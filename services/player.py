@@ -1,20 +1,32 @@
+
 import asyncio
 import random
 import time
+
 from collections import deque
-from tempfile import TemporaryDirectory
+from itertools import islice
 
 import discord
 
-from config import DEFAULT_VOLUME, HISTORY_LIMIT, MAX_QUEUE
+from config import (
+    DEFAULT_VOLUME,
+    HISTORY_LIMIT,
+    MAX_QUEUE,
+    PREFETCH_COUNT
+)
+
 from services.audio import CachedAudio
 from services.downloader import download_audio
+from services.prefetch import PrefetchCache
+
 
 class MusicPlayer:
 
     def __init__(self):
+
         self.queue = deque()
         self.history = deque(maxlen=HISTORY_LIMIT)
+
         self.returning = False
         self.current = None
         self.volume = DEFAULT_VOLUME
@@ -24,6 +36,9 @@ class MusicPlayer:
         self.shuffle = False
 
         self.task = None
+        self.cache = None
+        self.retired = set()
+
         self.started_at = None
         self.paused_at = None
         self.skipping = False
@@ -52,6 +67,7 @@ class MusicPlayer:
             self.current
             and self.current.duration is not None
         ):
+
             return min(
                 elapsed,
                 self.current.duration
@@ -102,6 +118,7 @@ class MusicPlayer:
                     finished.set_result(error)
 
             try:
+
                 event_loop.call_soon_threadsafe(
                     deliver
                 )
@@ -111,15 +128,13 @@ class MusicPlayer:
 
         try:
 
-            voice.play(
-                audio,
-                after=after
-            )
+            voice.play(audio, after=after)
 
             started = True
 
             self.started_at = time.monotonic()
             self.paused_at = None
+
             self.status = 'Reproduzindo'
 
             error = await finished
@@ -135,12 +150,14 @@ class MusicPlayer:
             else:
 
                 try:
+
                     await asyncio.wait_for(
                         cleaned.wait(),
                         timeout=10
                     )
 
                 except TimeoutError:
+
                     print(
                         'Aviso: demora na liberação do áudio.'
                     )
@@ -148,121 +165,165 @@ class MusicPlayer:
     async def _run(self, voice):
 
         owner = asyncio.current_task()
+        cache = None
 
         try:
+
+            # Aguarda a limpeza da sessão anterior.
+
+            if self.retired:
+
+                await asyncio.gather(
+                    *(
+                        asyncio.shield(task)
+                        for task in tuple(self.retired)
+                    ),
+                    return_exceptions=True
+                )
+
+            cache = PrefetchCache(download_audio)
+
+            self.cache = cache
 
             while self.queue and voice.is_connected():
 
                 track = self.queue.popleft()
 
                 self.current = track
+
                 self.started_at = None
                 self.paused_at = None
                 self.skipping = False
-                self.status = 'Preparando áudio...'
                 self.returning = False
+
+                self.status = 'Preparando áudio...'
+
                 played = False
 
                 try:
 
-                    with TemporaryDirectory(
-                        prefix='dj_cativeiro_',
-                        ignore_cleanup_errors=True
-                    ) as directory:
+                    self._sync_cache()
 
-                        self.status = 'Baixando áudio...'
+                    file = await cache.get(track)
 
-                        file = await download_audio(
-                            track,
-                            directory
-                        )
+                    if not voice.is_connected():
+                        break
 
-                        if not voice.is_connected():
+                    while voice.is_connected():
+
+                        if self.skipping:
                             break
 
-                        while voice.is_connected():
+                        error, elapsed = await self._play_file(
+                            voice,
+                            file
+                        )
 
-                            if self.skipping:
-                                break
+                        if error is None and elapsed > 0:
+                            played = True
 
-                            error, elapsed = await self._play_file(
-                                voice,
-                                file
+                        if self.skipping:
+
+                            self.status = 'Faixa pulada'
+
+                            break
+
+                        if error:
+                            raise RuntimeError(str(error))
+
+                        duration = track.duration
+
+                        if duration:
+
+                            tolerance = max(
+                                2,
+                                min(8, duration * 0.05)
                             )
 
-                            if error is None and elapsed > 0:
-                                played = True
+                            interrupted = (
+                                elapsed + tolerance < duration
+                            )
 
-                            if self.skipping:
+                        else:
 
-                                self.status = 'Faixa pulada'
-                                break
+                            interrupted = elapsed < 1
 
-                            if error:
-                                raise RuntimeError(str(error))
+                        if interrupted:
 
-                            duration = track.duration
+                            self.status = (
+                                'Áudio terminou antes do esperado'
+                            )
 
-                            if duration:
+                            print(
+                                f'Faixa interrompida: '
+                                f'{track.title} '
+                                f'({elapsed:.1f}s de {duration}s)'
+                            )
 
-                                tolerance = max(
-                                    2,
-                                    min(8, duration * 0.05)
-                                )
+                            break
 
-                                interrupted = (
-                                    elapsed + tolerance < duration
-                                )
+                        if not self.loop:
 
-                            else:
+                            self.status = 'Faixa encerrada'
 
-                                interrupted = elapsed < 1
+                            break
 
-                            if interrupted:
+                        self.started_at = None
+                        self.paused_at = None
 
-                                self.status = (
-                                    'Áudio terminou antes do esperado'
-                                )
-
-                                print(
-                                    f'Faixa interrompida: '
-                                    f'{track.title} '
-                                    f'({elapsed:.1f}s de {duration}s)'
-                                )
-
-                                break
-
-                            if not self.loop:
-
-                                self.status = 'Faixa encerrada'
-                                break
-
-                            self.started_at = None
-                            self.paused_at = None
-                            self.status = 'Repetindo música...'
+                        self.status = 'Repetindo música...'
 
                 except asyncio.CancelledError:
                     raise
 
                 except Exception as error:
 
-                    print(
-                        f'Erro de áudio: '
-                        f'{type(error).__name__}: {error}'
-                    )
+                    if self.skipping:
 
-                    self.status = (
-                        'Falha ao reproduzir uma faixa'
-                    )
+                        self.status = 'Faixa pulada'
+
+                    else:
+
+                        print(
+                            f'Erro de áudio: '
+                            f'{type(error).__name__}: {error}'
+                        )
+
+                        self.status = (
+                            'Falha ao reproduzir uma faixa'
+                        )
 
                 if played and not self.returning:
+
                     self.history.append(track)
 
                 self.current = None
                 self.started_at = None
                 self.paused_at = None
 
+                self._sync_cache()
+
         finally:
+
+            if self.cache is cache:
+
+                self.cache = None
+
+            if cache is not None:
+
+                closing = asyncio.create_task(
+                    cache.close()
+                )
+
+                try:
+
+                    await asyncio.shield(closing)
+
+                except asyncio.CancelledError:
+
+                    await closing
+
+                    raise
 
             if self.task is owner:
 
@@ -270,6 +331,7 @@ class MusicPlayer:
                 self.current = None
                 self.started_at = None
                 self.paused_at = None
+
                 self.idle_since = time.monotonic()
 
                 if self.status in (
@@ -277,7 +339,12 @@ class MusicPlayer:
                     'Faixa encerrada',
                     'Faixa pulada'
                 ):
+
                     self.status = 'Fila encerrada'
+
+                if self.queue and voice.is_connected():
+
+                    self.play_next(voice)
 
     def pause(self, voice):
 
@@ -302,6 +369,7 @@ class MusicPlayer:
             self.paused_at is not None
             and self.started_at is not None
         ):
+
             self.started_at += (
                 time.monotonic() - self.paused_at
             )
@@ -322,13 +390,17 @@ class MusicPlayer:
 
             voice.stop()
 
-        else:
+        elif self.current is None:
 
-            if self.current is None and self.queue:
+            if self.queue:
+
                 self.queue.popleft()
 
-            self._cancel(voice)
-            self.play_next(voice)
+            self._sync_cache()
+
+        elif self.started_at is None:
+
+            self._sync_cache()
 
         return True
 
@@ -336,10 +408,20 @@ class MusicPlayer:
 
         task, self.task = self.task, None
 
+        self.cache = None
+
         if voice is not None:
+
             voice.stop()
 
         if task is not None:
+
+            self.retired.add(task)
+
+            task.add_done_callback(
+                self.retired.discard
+            )
+
             task.cancel()
 
         self.current = None
@@ -350,18 +432,45 @@ class MusicPlayer:
     def stop(self, voice=None):
 
         self.queue.clear()
+
         self._cancel(voice)
 
         self.status = 'A festa acabou!'
+
+    def _sync_cache(self):
+
+        if self.cache is not None:
+
+            tracks = list(
+                islice(self.queue, PREFETCH_COUNT)
+            )
+
+            if (
+                self.current is not None
+                and not (
+                    self.skipping
+                    and self.started_at is None
+                )
+            ):
+
+                tracks.insert(
+                    0,
+                    self.current
+                )
+
+            self.cache.update(tracks)
 
     def add(self, track):
 
         self.queue.append(track)
 
         if self.shuffle:
+
             self._shuffle_queue()
 
         self.idle_since = None
+
+        self._sync_cache()
 
     def _shuffle_queue(self):
 
@@ -371,37 +480,51 @@ class MusicPlayer:
 
         self.queue = deque(tracks)
 
+        self._sync_cache()
+
     def toggle_shuffle(self):
 
         self.shuffle = not self.shuffle
 
         if self.shuffle:
+
             self._shuffle_queue()
 
         return self.shuffle
 
     def previous(self, voice):
-        # Retorna à faixa anterior sem perder a atual nem exceder a fila.
+
         if (
             not self.history
             or self.current is None
             or self.skipping
             or len(self.queue) + 2 > MAX_QUEUE
-            or not (voice.is_playing() or voice.is_paused())
+            or not (
+                voice.is_playing()
+                or voice.is_paused()
+            )
         ):
+
             return False
 
         previous_track = self.history.pop()
+
         self.queue.appendleft(self.current)
         self.queue.appendleft(previous_track)
+
         self.returning = True
         self.skipping = True
+
+        self._sync_cache()
+
         voice.stop()
+
         return True
 
     def remove_track(self, position):
 
         if not 1 <= position <= len(self.queue):
+
             raise ValueError('Posição inválida.')
 
         return self._remove_at(position)
@@ -412,6 +535,8 @@ class MusicPlayer:
 
         del self.queue[position - 1]
 
+        self._sync_cache()
+
         return track
 
     def move_track(self, origin, destination):
@@ -419,16 +544,23 @@ class MusicPlayer:
         size = len(self.queue)
 
         if not 1 <= origin <= size:
+
             raise ValueError('Origem inválida.')
 
         if not 1 <= destination <= size:
+
             raise ValueError('Destino inválido.')
 
         track = self.queue[origin - 1]
 
         del self.queue[origin - 1]
 
-        self.queue.insert(destination - 1, track)
+        self.queue.insert(
+            destination - 1,
+            track
+        )
+
+        self._sync_cache()
 
         return track
 
@@ -437,6 +569,8 @@ class MusicPlayer:
         quantity = len(self.queue)
 
         self.queue.clear()
+
+        self._sync_cache()
 
         return quantity
 
@@ -450,4 +584,5 @@ class MusicPlayer:
             voice.source,
             discord.PCMVolumeTransformer
         ):
+
             voice.source.volume = self.volume
