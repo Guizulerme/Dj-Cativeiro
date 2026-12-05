@@ -1,0 +1,55 @@
+import discord
+
+from utils.formatters import format_time
+
+def queue_embed(player):
+    embed = discord.Embed(title='Lista de detentos musicais', color=discord.Color.red())
+    if player.current:
+        embed.add_field(name='Faixa atual', value=player.current.title[:200], inline=False)
+    embed.description = '\n'.join(
+        f'{i}. {track.title[:100]}' for i, track in enumerate(player.queue, 1)
+    ) or 'A fila está vazia.'
+    return embed
+
+
+def panel_embed(player):
+    track = player.current
+    embed = discord.Embed(title='🎧 Cativeiro musical', color=discord.Color.red())
+    if track:
+        embed.description = f'**{discord.utils.escape_markdown(track.title[:200])}**'
+        if track.artist:
+            embed.description += f'\n{discord.utils.escape_markdown(track.artist[:150])}'
+        if track.url:
+            embed.url = track.url
+        if track.thumbnail:
+            embed.set_thumbnail(url=track.thumbnail)
+        elapsed = player.elapsed
+        if track.duration and track.duration > 0:
+            count = min(16, int(elapsed / track.duration * 16))
+            progress = '▰' * count + '▱' * (16 - count)
+            timing = f'{progress}\n`{format_time(elapsed)} / {format_time(track.duration)}`'
+        else:
+            timing = f'`{format_time(elapsed)} / duração indisponível`'
+        embed.add_field(name='Progresso aproximado', value=timing, inline=False)
+    else:
+        embed.description = 'Nenhuma faixa em reprodução.'
+    embed.add_field(name='Estado', value=player.status, inline=False)
+    embed.add_field(name='Fila', value=str(len(player.queue)))
+    embed.add_field(name='Loop', value='Ligado' if player.loop else 'Desligado')
+    embed.add_field(name='Shuffle', value='Ligado' if player.shuffle else 'Desligado')
+    if player.queue:
+        embed.add_field(name='Próxima', value=player.queue[0].title[:150], inline=False)
+    embed.set_footer(text='Você tem direito a permanecer ouvindo.')
+    return embed
+
+
+def history_embed(player):
+    embed = discord.Embed(
+        title='Ficha criminal musical',
+        color=discord.Color.red()
+    )
+    embed.description = '\n'.join(
+        f'{i}. {track.title[:100]}'
+        for i, track in enumerate(reversed(player.history), 1)
+    ) or 'Nenhum antecedente musical.'
+    return embed

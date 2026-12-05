@@ -1,0 +1,41 @@
+
+# Credenciais
+.env
+.env.*
+!.env.example
+
+# Ambiente virtual
+.venv/
+venv/
+
+# Cache do Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Arquivos de áudio
+musicas/
+cache/
+temp/
+*.mp3
+*.wav
+*.webm
+*.m4a
+*.ogg
+*.flac
+
+# Banco de dados local
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+logs/
+
+# Configurações locais
+.vscode/
+
+# Backups
+*.zip
+backups/
