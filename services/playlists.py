@@ -1,4 +1,3 @@
-
 """Importação de metadados, sem baixar o áudio da playlist."""
 
 import asyncio
@@ -9,7 +8,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import yt_dlp
 
-from config import MAX_QUEUE
+from config import MAX_PLAYLIST
 from services.models import Track
 from services.sources import validate_link
 
@@ -21,10 +20,17 @@ class Playlist:
     skipped: int
 
 
+def is_playlist_link(link):
+    validate_link(link)
+    parsed = urlparse(link)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    return parsed.path.rstrip('/') == '/playlist' or 'list' in params
+
+
 def playlist_url(link):
     validate_link(link)
 
-    values = parse_qs(urlparse(link).query).get('list', [])
+    values = parse_qs(urlparse(link).query, keep_blank_values=True).get('list', [])
 
     if len(values) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]+', values[0]):
         raise ValueError('Envie um link com uma playlist do YouTube.')
@@ -38,7 +44,7 @@ def extract_playlist(link):
     options = {
         'extract_flat': 'in_playlist',
         'noplaylist': False,
-        'playlistend': MAX_QUEUE,
+        'playlistend': MAX_PLAYLIST,
         'ignoreerrors': True,
         'quiet': True,
         'socket_timeout': 15,
@@ -53,7 +59,7 @@ def extract_playlist(link):
         if not info or info.get('entries') is None:
             raise ValueError('Não consegui ler essa playlist.')
 
-        for entry in islice(info['entries'], MAX_QUEUE):
+        for entry in islice(info['entries'], MAX_PLAYLIST):
 
             if not isinstance(entry, dict):
                 skipped += 1
@@ -118,8 +124,7 @@ def extract_playlist(link):
             tracks,
             skipped
         )
-
-
+    
 async def search_playlist(link):
     return await asyncio.wait_for(
         asyncio.to_thread(extract_playlist, link),

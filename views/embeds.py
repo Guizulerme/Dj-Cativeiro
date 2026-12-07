@@ -2,13 +2,24 @@ import discord
 
 from utils.formatters import format_time
 
-def queue_embed(player):
-    embed = discord.Embed(title='Lista de detentos musicais', color=discord.Color.red())
+def queue_embed(player, page=1):
+    per_page = 20
+    tracks = list(player.queue)
+    total_pages = max(1, (len(tracks) + per_page - 1) // per_page)
+    page = max(1, min(page, total_pages))
+    start = (page - 1) * per_page
+
+    embed = discord.Embed(
+        title='Lista de detentos musicais', color=discord.Color.red()
+    )
     if player.current:
         embed.add_field(name='Faixa atual', value=player.current.title[:200], inline=False)
+
     embed.description = '\n'.join(
-        f'{i}. {track.title[:100]}' for i, track in enumerate(player.queue, 1)
+        f'{i}. {discord.utils.escape_markdown(track.title[:80])}'
+        for i, track in enumerate(tracks[start:start + per_page], start + 1)
     ) or 'A fila está vazia.'
+    embed.set_footer(text=f'Página {page}/{total_pages} | {len(tracks)} na fila | /queue pagina')
     return embed
 
 
