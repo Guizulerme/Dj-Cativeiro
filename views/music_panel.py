@@ -1,5 +1,7 @@
 import discord
 
+from utils.interaction_errors import handle_interaction_error
+
 class MusicView(discord.ui.View):
     def __init__(self, cog, guild_id):
         super().__init__(timeout=None)
@@ -19,6 +21,9 @@ class MusicView(discord.ui.View):
             await interaction.response.send_message('Use o painel mais recente.', ephemeral=True)
             return False
         return await self.cog.get_voice(interaction) is not None
+
+    async def on_error(self, interaction, error, item):
+        await handle_interaction_error(interaction, error, source='botão do painel')
 
     async def apply(self, interaction, action):
         await self.cog.control(interaction, action)

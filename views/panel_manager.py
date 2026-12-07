@@ -1,9 +1,13 @@
 import asyncio
+import logging
 
 import discord
 
 from views.embeds import panel_embed
 from views.music_panel import MusicView
+from utils.logging_setup import log_failure
+
+logger = logging.getLogger('dj_cativeiro.panel')
 
 
 class PanelManager:
@@ -63,7 +67,7 @@ class PanelManager:
                 )
             except discord.HTTPException as error:
                 view.stop()
-                print(f'Erro ao publicar painel: {error}')
+                log_failure(logger, 'Falha ao publicar painel', error)
                 await interaction.followup.send('Não consegui publicar o painel neste canal.', ephemeral=True)
                 return False
             self.panels[guild_id] = (message, view)

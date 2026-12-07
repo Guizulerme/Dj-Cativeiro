@@ -1,12 +1,16 @@
 import os
 
+import logging
+import os
+
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
-load_dotenv()
+from utils.logging_setup import configure_logging, log_failure
+from utils.interaction_errors import handle_interaction_error
 
-TOKEN = os.getenv('DISCORD_TOKEN')
+logger = logging.getLogger('dj_cativeiro.main')
 
 
 class DJCativeiro(commands.Bot):
@@ -16,16 +20,13 @@ class DJCativeiro(commands.Bot):
 
         synced = await self.tree.sync()
 
-        print(f'{len(synced)} comandos sincronizados!')
+        logger.info('%d comandos sincronizados!', len(synced))
 
         for command in synced:
-            print(f'/{command.name}')
+            logger.debug('Comando sincronizado: /%s', command.name)
 
     async def on_ready(self):
-        print('=' * 45)
-        print(f'{self.user} está online!')
-        print('O cativeiro está oficialmente aberto.')
-        print('=' * 45)
+        logger.info('Bot online. O cativeiro está oficialmente aberto.')
 
         await self.change_presence(
             activity=discord.Activity(
@@ -50,7 +51,26 @@ async def ping(interaction: discord.Interaction):
     )
 
 
-if not TOKEN:
-    raise RuntimeError('Token não encontrado no .env.')
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error):
+    await handle_interaction_error(interaction, error, source='slash command')
 
-bot.run(TOKEN)
+
+def main():
+    configure_logging()
+    load_dotenv()
+    token = os.getenv('DISCORD_TOKEN')
+
+    if not token:
+        logger.error('DISCORD_TOKEN não configurado.')
+        raise RuntimeError('Token não encontrado no .env.')
+
+    try:
+        bot.run(token)
+    except Exception as error:
+        log_failure(logger, 'Falha na execução do bot', error)
+        raise
+
+
+if __name__ == '__main__':
+    main()

@@ -1,17 +1,25 @@
 
 import asyncio
+import logging
 import time
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from config import IDLE_SECONDS, MAX_QUEUE, PANEL_REFRESH_SECONDS
+from config import (
+    IDLE_SECONDS, MAX_QUEUE, MAX_PLAYLIST, PANEL_REFRESH_SECONDS,
+    PLAY_COOLDOWN, PLAYLIST_COOLDOWN, MAX_TRACK_DURATION, SEARCH_TIMEOUT
+)
 from services.player import MusicPlayer
-from services.playlists import playlist_url, search_playlist
-from services.sources import search_audio, validate_link
+from services.playlists import is_playlist_link, playlist_url, extract_playlist
+from services.sources import extract_audio
+from services.rate_limiter import RequestLimiter, RateLimitError, allowed_duration
 from views.embeds import queue_embed, history_embed
 from views.panel_manager import PanelManager
+from utils.logging_setup import log_failure
+
+logger = logging.getLogger('dj_cativeiro.music')
 
 
 class Music(commands.Cog):
@@ -19,6 +27,7 @@ class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.players = {}
+        self.request_limiter = RequestLimiter()
         self.panel_manager = PanelManager(self)
 
     async def cog_load(self):
@@ -115,13 +124,14 @@ class Music(commands.Cog):
                         )
 
                         if idle or empty:
+                            logger.info('Desconectando por inatividade ou canal vazio.')
                             player.stop(voice)
                             await voice.disconnect()
 
                 await self.panel_manager.refresh_panel(guild_id)
 
             except Exception as error:
-                print(f'Erro na manutenção do servidor {guild_id}: {error}')
+                log_failure(logger, 'Falha na manutenção do servidor', error)
 
     @maintenance.before_loop
     async def before_maintenance(self):
@@ -168,7 +178,7 @@ class Music(commands.Cog):
 
                 except (discord.DiscordException, asyncio.TimeoutError) as error:
 
-                    print(f'Erro de conexão: {error}')
+                    log_failure(logger, 'Falha na conexão de voz', error)
 
                     await interaction.followup.send(
                         'Não consegui entrar na call.'
@@ -185,285 +195,143 @@ class Music(commands.Cog):
 
     @app_commands.command(
         name='play',
-        description='Adiciona uma música pelo link do YouTube.'
+        description='Adiciona uma música ou playlist do YouTube.'
     )
-    @app_commands.describe(link='Link de um vídeo individual')
+    @app_commands.describe(link='Link de vídeo ou playlist')
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, link: str):
-
         user_voice = interaction.user.voice
-
         if not user_voice or not user_voice.channel:
-
             await interaction.response.send_message(
-                'Entra na call primeiro, desgraça!',
-                ephemeral=True
+                'Entra na call primeiro, desgraça!', ephemeral=True
             )
-
             return
 
         link = link.strip()
-
         try:
-            validate_link(link)
-
+            is_playlist = is_playlist_link(link)
+            if is_playlist:
+                link = playlist_url(link)
         except ValueError as error:
-
-            await interaction.response.send_message(
-                str(error),
-                ephemeral=True
-            )
-
+            await interaction.response.send_message(str(error), ephemeral=True)
             return
 
         channel = user_voice.channel
         player = self.get_player(interaction.guild_id)
-
         await interaction.response.defer()
 
         voice = interaction.guild.voice_client
-
         if voice and voice.channel != channel:
-
-            await interaction.followup.send(
-                'Já estou trabalhando em outra call!'
-            )
-
-            return
-
-        try:
-            track = await search_audio(link)
-
-        except Exception as error:
-
-            print(f'Erro na pesquisa: {error}')
-
-            await interaction.followup.send(
-                'Deu merda! Não consegui carregar a música.'
-            )
-
-            return
-
-        async with player.lock:
-
-            if (
-                not interaction.user.voice
-                or interaction.user.voice.channel != channel
-            ):
-
-                await interaction.followup.send(
-                    'Tu saiu da call, criatura!'
-                )
-
-                return
-
-            voice = interaction.guild.voice_client
-
-            if voice and voice.channel != channel:
-
-                await interaction.followup.send(
-                    'Já estou trabalhando em outra call!'
-                )
-
-                return
-
-            if len(player.queue) >= MAX_QUEUE:
-
-                await interaction.followup.send(
-                    'O cativeiro atingiu sua lotação!'
-                )
-
-                return
-
-            if not voice or not voice.is_connected():
-
-                try:
-                    voice = await channel.connect()
-
-                except (discord.DiscordException, asyncio.TimeoutError) as error:
-
-                    print(f'Erro de conexão: {error}')
-
-                    await interaction.followup.send(
-                        'Não consegui entrar na call.'
-                    )
-
-                    return
-
-                player.empty_since = None
-
-            player.add(track)
-
-            started = player.play_next(voice)
-
-            if started:
-                text = f'Carregando: **{track.title[:200]}**'
-
-            else:
-                text = f'**{track.title[:200]}** adicionada à fila.'
-
-        await interaction.followup.send(
-            text,
-            allowed_mentions=discord.AllowedMentions.none()
-        )
-
-        if not await self.panel_manager.refresh_panel(interaction.guild_id):
-            await self.panel_manager.show_panel(interaction)
-
-    @app_commands.command(
-        name='playlist',
-        description='Importa até 20 faixas de uma playlist do YouTube.'
-    )
-    @app_commands.describe(
-        link='Link da playlist (somente conteúdo autorizado)'
-    )
-    @app_commands.guild_only()
-    async def playlist(self, interaction: discord.Interaction, link: str):
-
-        user_voice = interaction.user.voice
-
-        if not user_voice or not user_voice.channel:
-
-            await interaction.response.send_message(
-                'Entra na call primeiro!',
-                ephemeral=True
-            )
-
-            return
-
-        channel = user_voice.channel
-
-        try:
-            link = playlist_url(link.strip())
-
-        except ValueError as error:
-
-            await interaction.response.send_message(
-                str(error),
-                ephemeral=True
-            )
-
-            return
-
-        player = self.get_player(interaction.guild_id)
-
-        await interaction.response.defer()
-
-        voice = interaction.guild.voice_client
-
-        if voice and voice.channel != channel:
-
-            await interaction.followup.send(
-                'Já estou trabalhando em outra call!'
-            )
-
+            await interaction.followup.send('Já estou trabalhando em outra call!')
             return
 
         if len(player.queue) >= MAX_QUEUE:
-
-            await interaction.followup.send(
-                'O cativeiro atingiu sua lotação!'
-            )
-
+            await interaction.followup.send('O cativeiro atingiu sua lotação!')
             return
 
         try:
-            result = await search_playlist(link)
-
-        except Exception as error:
-
-            print(f'Erro ao importar playlist: {type(error).__name__}')
-
-            await interaction.followup.send(
-                'Não consegui ler essa playlist.'
+            result = await self.request_limiter.search(
+                interaction.guild_id,
+                interaction.user.id,
+                PLAYLIST_COOLDOWN if is_playlist else PLAY_COOLDOWN,
+                extract_playlist if is_playlist else extract_audio,
+                link,
+                timeout=SEARCH_TIMEOUT
             )
+            tracks = result.tracks if is_playlist else [result]
 
+        except RateLimitError as error:
+            logger.warning('Pedido recusado pelo limitador.')
+            await interaction.followup.send(str(error), ephemeral=True)
             return
 
-        if not result.tracks:
-
+        except TimeoutError:
+            logger.warning('Tempo limite da pesquisa atingido.')
             await interaction.followup.send(
-                'Nenhuma faixa utilizável encontrada.'
+                'A pesquisa demorou demais. Tente novamente mais tarde.',
+                ephemeral=True
             )
+            return
 
+        except Exception as error:
+            log_failure(logger, 'Falha na pesquisa', error)
+            await interaction.followup.send(
+                'Deu merda! Não consegui carregar o link.'
+            )
+            return
+
+        if not tracks:
+            await interaction.followup.send('Nenhuma faixa utilizável encontrada.')
+            return
+
+        original_count = len(tracks)
+        tracks = [
+            track for track in tracks
+            if allowed_duration(track, MAX_TRACK_DURATION)
+        ]
+        rejected_duration = original_count - len(tracks)
+
+        if rejected_duration:
+            logger.info('%d faixas descartadas pela regra de duração.', rejected_duration)
+
+        if not tracks:
+            await interaction.followup.send(
+                f'Nenhuma faixa com duração conhecida de até '
+                f'{MAX_TRACK_DURATION // 60} minutos.',
+                ephemeral=True
+            )
             return
 
         async with player.lock:
-
-            if (
-                not interaction.user.voice
-                or interaction.user.voice.channel != channel
-            ):
-
-                await interaction.followup.send(
-                    'Tu saiu da call, criatura!'
-                )
-
+            if not interaction.user.voice or interaction.user.voice.channel != channel:
+                await interaction.followup.send('Tu saiu da call, criatura!')
                 return
 
             voice = interaction.guild.voice_client
-
             if voice and voice.channel != channel:
-
-                await interaction.followup.send(
-                    'Já estou trabalhando em outra call!'
-                )
-
+                await interaction.followup.send('Já estou trabalhando em outra call!')
                 return
 
-            available = max(
-                0,
-                MAX_QUEUE - len(player.queue)
-            )
-
-            selected = result.tracks[:available]
-
+            available = max(0, MAX_QUEUE - len(player.queue))
+            selected = tracks[:available]
             if not selected:
-
-                await interaction.followup.send(
-                    'O cativeiro atingiu sua lotação!'
-                )
-
+                await interaction.followup.send('O cativeiro atingiu sua lotação!')
                 return
 
             if not voice or not voice.is_connected():
-
                 try:
                     voice = await channel.connect()
-
-                except (discord.DiscordException, asyncio.TimeoutError):
-
-                    await interaction.followup.send(
-                        'Não consegui entrar na call.'
-                    )
-
+                except (discord.DiscordException, asyncio.TimeoutError) as error:
+                    log_failure(logger, 'Falha na conexão de voz', error)
+                    await interaction.followup.send('Não consegui entrar na call.')
                     return
-
                 player.empty_since = None
 
-            # Adiciona todas as faixas selecionadas.
             for track in selected:
                 player.add(track)
+            started = player.play_next(voice)
+            logger.info(
+                'Pedido aceito: tipo=%s, adicionadas=%d, fila=%d',
+                'playlist' if is_playlist else 'faixa',
+                len(selected), len(player.queue)
+            )
 
-            player.play_next(voice)
-
-        title = discord.utils.escape_markdown(
-            result.title[:150]
-        )
-
-        text = (
-            f'**{title}**: '
-            f'{len(selected)} detentos musicais adicionados.\n'
-            f'{result.skipped} entradas descartadas; '
-            f'{len(result.tracks) - len(selected)} sem espaço na fila.\n'
-            f'Foram consultadas até {MAX_QUEUE} entradas da playlist.'
-        )
+        if is_playlist:
+            title = discord.utils.escape_markdown(result.title[:150])
+            text = (
+                f'**{title}**: {len(selected)} detentos musicais adicionados.\n'
+                f'{result.skipped} entradas indisponíveis; '
+                f'{rejected_duration} fora da regra de duração; '
+                f'{len(tracks) - len(selected)} sem espaço na fila.\n'
+                f'Foram consultadas até {MAX_PLAYLIST} entradas da playlist.'
+            )
+        else:
+            title = discord.utils.escape_markdown(selected[0].title[:200])
+            text = f'Carregando: **{title}**' if started else f'**{title}** adicionada à fila.'
 
         await interaction.followup.send(
-            text,
-            allowed_mentions=discord.AllowedMentions.none()
+            text, allowed_mentions=discord.AllowedMentions.none()
         )
-
         if not await self.panel_manager.refresh_panel(interaction.guild_id):
             await self.panel_manager.show_panel(interaction)
 
@@ -577,6 +445,7 @@ class Music(commands.Cog):
             elif action == 'stop':
 
                 player.stop(voice)
+                logger.info('Reprodução encerrada por comando.')
 
                 text = 'A festa acabou, seus felas da puta!'
 
@@ -585,6 +454,7 @@ class Music(commands.Cog):
                 player.stop(voice)
 
                 await voice.disconnect()
+                logger.info('Conexão de voz encerrada por comando.')
 
                 text = 'Cativeiro encerrado. Vão com Deus.'
 
@@ -641,15 +511,13 @@ class Music(commands.Cog):
 
     @app_commands.command(
         name='queue',
-        description='Mostra a fila de músicas.'
+        description='Mostra a fila de músicas por página.'
     )
+    @app_commands.describe(pagina='Número da página (20 músicas por página)')
     @app_commands.guild_only()
-    async def queue(self, interaction: discord.Interaction):
-
+    async def queue(self, interaction: discord.Interaction, pagina: int = 1):
         await interaction.response.send_message(
-            embed=queue_embed(
-                self.get_player(interaction.guild_id)
-            )
+            embed=queue_embed(self.get_player(interaction.guild_id), pagina)
         )
 
     @app_commands.command(
