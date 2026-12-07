@@ -1,5 +1,6 @@
 
 import asyncio
+import logging
 import time
 
 import discord
@@ -16,6 +17,9 @@ from services.sources import extract_audio
 from services.rate_limiter import RequestLimiter, RateLimitError, allowed_duration
 from views.embeds import queue_embed, history_embed
 from views.panel_manager import PanelManager
+from utils.logging_setup import log_failure
+
+logger = logging.getLogger('dj_cativeiro.music')
 
 
 class Music(commands.Cog):
@@ -120,13 +124,14 @@ class Music(commands.Cog):
                         )
 
                         if idle or empty:
+                            logger.info('Desconectando por inatividade ou canal vazio.')
                             player.stop(voice)
                             await voice.disconnect()
 
                 await self.panel_manager.refresh_panel(guild_id)
 
             except Exception as error:
-                print(f'Erro na manutenção do servidor {guild_id}: {error}')
+                log_failure(logger, 'Falha na manutenção do servidor', error)
 
     @maintenance.before_loop
     async def before_maintenance(self):
@@ -173,7 +178,7 @@ class Music(commands.Cog):
 
                 except (discord.DiscordException, asyncio.TimeoutError) as error:
 
-                    print(f'Erro de conexão: {error}')
+                    log_failure(logger, 'Falha na conexão de voz', error)
 
                     await interaction.followup.send(
                         'Não consegui entrar na call.'
@@ -236,10 +241,12 @@ class Music(commands.Cog):
             tracks = result.tracks if is_playlist else [result]
 
         except RateLimitError as error:
+            logger.warning('Pedido recusado pelo limitador.')
             await interaction.followup.send(str(error), ephemeral=True)
             return
 
         except TimeoutError:
+            logger.warning('Tempo limite da pesquisa atingido.')
             await interaction.followup.send(
                 'A pesquisa demorou demais. Tente novamente mais tarde.',
                 ephemeral=True
@@ -247,7 +254,7 @@ class Music(commands.Cog):
             return
 
         except Exception as error:
-            print(f'Erro na pesquisa: {type(error).__name__}')
+            log_failure(logger, 'Falha na pesquisa', error)
             await interaction.followup.send(
                 'Deu merda! Não consegui carregar o link.'
             )
@@ -263,6 +270,9 @@ class Music(commands.Cog):
             if allowed_duration(track, MAX_TRACK_DURATION)
         ]
         rejected_duration = original_count - len(tracks)
+
+        if rejected_duration:
+            logger.info('%d faixas descartadas pela regra de duração.', rejected_duration)
 
         if not tracks:
             await interaction.followup.send(
@@ -291,7 +301,8 @@ class Music(commands.Cog):
             if not voice or not voice.is_connected():
                 try:
                     voice = await channel.connect()
-                except (discord.DiscordException, asyncio.TimeoutError):
+                except (discord.DiscordException, asyncio.TimeoutError) as error:
+                    log_failure(logger, 'Falha na conexão de voz', error)
                     await interaction.followup.send('Não consegui entrar na call.')
                     return
                 player.empty_since = None
@@ -299,6 +310,11 @@ class Music(commands.Cog):
             for track in selected:
                 player.add(track)
             started = player.play_next(voice)
+            logger.info(
+                'Pedido aceito: tipo=%s, adicionadas=%d, fila=%d',
+                'playlist' if is_playlist else 'faixa',
+                len(selected), len(player.queue)
+            )
 
         if is_playlist:
             title = discord.utils.escape_markdown(result.title[:150])
@@ -429,6 +445,7 @@ class Music(commands.Cog):
             elif action == 'stop':
 
                 player.stop(voice)
+                logger.info('Reprodução encerrada por comando.')
 
                 text = 'A festa acabou, seus felas da puta!'
 
@@ -437,6 +454,7 @@ class Music(commands.Cog):
                 player.stop(voice)
 
                 await voice.disconnect()
+                logger.info('Conexão de voz encerrada por comando.')
 
                 text = 'Cativeiro encerrado. Vão com Deus.'
 
