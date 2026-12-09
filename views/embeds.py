@@ -64,3 +64,18 @@ def history_embed(player):
         for i, track in enumerate(reversed(player.history), 1)
     ) or 'Nenhum antecedente musical.'
     return embed
+
+
+def persistent_history_embed(rows):
+    embed = discord.Embed(
+        title='Ficha criminal musical', color=discord.Color.red()
+    )
+    lines = []
+    for i, row in enumerate(rows[:20], 1):
+        title = ' '.join(row['title'].split())[:70]
+        title = discord.utils.escape_markdown(title) or 'Sem título'
+        date = row['played_at'][:16]
+        lines.append(f'{i}. {title} | {date} UTC')
+    embed.description = '\n'.join(lines) or 'Nenhum antecedente musical.'
+    embed.set_footer(text='Últimas 20 faixas registradas • Horário UTC')
+    return embed

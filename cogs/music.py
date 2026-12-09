@@ -9,13 +9,15 @@ from discord.ext import commands, tasks
 
 from config import (
     IDLE_SECONDS, MAX_QUEUE, MAX_PLAYLIST, PANEL_REFRESH_SECONDS,
-    PLAY_COOLDOWN, PLAYLIST_COOLDOWN, MAX_TRACK_DURATION, SEARCH_TIMEOUT
+    PLAY_COOLDOWN, PLAYLIST_COOLDOWN, MAX_TRACK_DURATION, SEARCH_TIMEOUT,
+    HISTORY_LIMIT
 )
+from services.database import Database
 from services.player import MusicPlayer
 from services.playlists import is_playlist_link, playlist_url, extract_playlist
 from services.sources import extract_audio
 from services.rate_limiter import RequestLimiter, RateLimitError, allowed_duration
-from views.embeds import queue_embed, history_embed
+from views.embeds import queue_embed, persistent_history_embed
 from views.panel_manager import PanelManager
 from utils.logging_setup import log_failure
 
@@ -27,10 +29,13 @@ class Music(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.players = {}
+        self.database = Database()
         self.request_limiter = RequestLimiter()
         self.panel_manager = PanelManager(self)
 
     async def cog_load(self):
+        await asyncio.to_thread(self.database.initialize)
+        logger.info('Banco SQLite inicializado.')
         self.maintenance.start()
 
     def cog_unload(self):
@@ -44,7 +49,9 @@ class Music(commands.Cog):
 
     def get_player(self, guild_id):
         if guild_id not in self.players:
-            self.players[guild_id] = MusicPlayer()
+            self.players[guild_id] = MusicPlayer(
+                database=self.database, guild_id=guild_id
+            )
 
         return self.players[guild_id]
 
@@ -335,6 +342,24 @@ class Music(commands.Cog):
         if not await self.panel_manager.refresh_panel(interaction.guild_id):
             await self.panel_manager.show_panel(interaction)
 
+    async def send_persistent_history(self, interaction):
+        try:
+            rows = await asyncio.to_thread(
+                self.database.get_history, interaction.guild_id, HISTORY_LIMIT
+            )
+        except Exception as error:
+            log_failure(logger, 'Falha ao consultar histórico musical', error)
+            await interaction.followup.send(
+                'Não consegui consultar o histórico agora.', ephemeral=True
+            )
+            return
+
+        await interaction.followup.send(
+            embed=persistent_history_embed(rows),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+
     async def control(self, interaction, action, value=None):
 
         voice = await self.get_voice(interaction)
@@ -346,6 +371,11 @@ class Music(commands.Cog):
             ephemeral=True,
             thinking=True
         )
+
+        if action == 'history':
+            if await self.get_voice(interaction) is not None:
+                await self.send_persistent_history(interaction)
+            return
 
         player = self.get_player(interaction.guild_id)
 
@@ -368,15 +398,6 @@ class Music(commands.Cog):
 
                 await interaction.followup.send(
                     embed=queue_embed(player),
-                    ephemeral=True
-                )
-
-                return
-
-            if action == 'history':
-
-                await interaction.followup.send(
-                    embed=history_embed(player),
                     ephemeral=True
                 )
 
@@ -649,12 +670,8 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def history(self, interaction: discord.Interaction):
 
-        player = self.get_player(interaction.guild_id)
-
-        await interaction.response.send_message(
-            embed=history_embed(player),
-            ephemeral=True
-        )
+        await interaction.response.defer(ephemeral=True)
+        await self.send_persistent_history(interaction)
 
     @app_commands.command(
         name='previous',

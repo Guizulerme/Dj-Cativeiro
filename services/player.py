@@ -17,7 +17,9 @@ logger = logging.getLogger('dj_cativeiro.player')
 
 class MusicPlayer:
 
-    def __init__(self):
+    def __init__(self, database=None, guild_id=None):
+        self.database = database
+        self.guild_id = guild_id
         self.queue = deque()
         self.history = deque(maxlen=HISTORY_LIMIT)
         self.returning = False
@@ -146,12 +148,16 @@ class MusicPlayer:
                     else:
                         log_failure(logger, 'Falha na reprodução da faixa', error)
                         self.status = 'Falha ao reproduzir uma faixa'
-                if played and (not self.returning):
+                remember = played and not self.returning
+                if remember:
                     self.history.append(track)
                 self.current = None
                 self.started_at = None
                 self.paused_at = None
                 self._sync_cache()
+
+                if remember:
+                    await self._record_history(track)
         finally:
             if self.cache is cache:
                 self.cache = None
@@ -172,6 +178,18 @@ class MusicPlayer:
                     self.status = 'Fila encerrada'
                 if self.queue and voice.is_connected():
                     self.play_next(voice)
+
+    async def _record_history(self, track):
+        # Mantém o banco independente do histórico usado por /previous.
+        if self.database is None or self.guild_id is None or not track.url:
+            return
+        try:
+            await asyncio.to_thread(
+                self.database.record_play,
+                self.guild_id, track.title, track.url
+            )
+        except Exception as error:
+            log_failure(logger, 'Falha ao salvar histórico musical', error)
 
     def pause(self, voice):
         if not voice.is_playing():
