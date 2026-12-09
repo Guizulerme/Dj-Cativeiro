@@ -39,3 +39,10 @@ logs/
 # Backups
 *.zip
 backups/
+
+# Banco de dados local
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
