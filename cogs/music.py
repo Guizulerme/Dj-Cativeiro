@@ -30,11 +30,13 @@ class Music(commands.Cog):
         self.bot = bot
         self.players = {}
         self.database = Database()
+        self.settings_cache = {}
         self.request_limiter = RequestLimiter()
         self.panel_manager = PanelManager(self)
 
     async def cog_load(self):
         await asyncio.to_thread(self.database.initialize)
+        self.settings_cache = await asyncio.to_thread(self.database.load_settings)
         logger.info('Banco SQLite inicializado.')
         self.maintenance.start()
 
@@ -49,11 +51,26 @@ class Music(commands.Cog):
 
     def get_player(self, guild_id):
         if guild_id not in self.players:
-            self.players[guild_id] = MusicPlayer(
-                database=self.database, guild_id=guild_id
-            )
+            player = MusicPlayer(database=self.database, guild_id=guild_id)
+            saved = self.settings_cache.get(str(guild_id), {})
+            player.volume = saved.get('volume', round(player.volume * 100)) / 100
+            player.loop = bool(saved.get('loop', False))
+            player.shuffle = bool(saved.get('shuffle', False))
+            player.idle_seconds = saved.get('idle_seconds', IDLE_SECONDS)
+            self.players[guild_id] = player
 
         return self.players[guild_id]
+
+    async def save_setting(self, guild_id, field, value):
+        try:
+            await asyncio.to_thread(
+                self.database.save_setting, guild_id, field, value
+            )
+        except Exception as error:
+            log_failure(logger, 'Falha ao salvar configuração', error)
+            return False
+        self.settings_cache.setdefault(str(guild_id), {})[field] = value
+        return True
 
     async def get_voice(self, interaction):
         voice = interaction.guild.voice_client if interaction.guild else None
@@ -122,12 +139,12 @@ class Music(commands.Cog):
 
                         idle = (
                             player.idle_since is not None
-                            and now - player.idle_since >= IDLE_SECONDS
+                            and now - player.idle_since >= player.idle_seconds
                         )
 
                         empty = (
                             player.empty_since is not None
-                            and now - player.empty_since >= IDLE_SECONDS
+                            and now - player.empty_since >= player.idle_seconds
                         )
 
                         if idle or empty:
@@ -443,12 +460,18 @@ class Music(commands.Cog):
 
             elif action == 'loop':
 
+                if not await self.save_setting(interaction.guild_id, 'loop', not player.loop):
+                    await interaction.followup.send('Não consegui salvar o loop.', ephemeral=True)
+                    return
                 player.loop = not player.loop
 
                 text = f'Loop {"ligado" if player.loop else "desligado"}.'
 
             elif action == 'shuffle':
 
+                if not await self.save_setting(interaction.guild_id, 'shuffle', not player.shuffle):
+                    await interaction.followup.send('Não consegui salvar o shuffle.', ephemeral=True)
+                    return
                 text = (
                     f'Shuffle '
                     f'{"ligado" if player.toggle_shuffle() else "desligado"}.'
@@ -456,6 +479,9 @@ class Music(commands.Cog):
 
             elif action == 'volume':
 
+                if not await self.save_setting(interaction.guild_id, 'volume', value):
+                    await interaction.followup.send('Não consegui salvar o volume.', ephemeral=True)
+                    return
                 player.set_volume(voice, value)
 
                 text = (
@@ -672,6 +698,58 @@ class Music(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
         await self.send_persistent_history(interaction)
+
+    @app_commands.command(name='settings', description='Mostra as configurações do servidor.')
+    @app_commands.describe(inatividade='Tempo em minutos (somente quem gerencia o servidor)')
+    @app_commands.guild_only()
+    async def settings(
+        self, interaction: discord.Interaction,
+        inatividade: app_commands.Range[int, 1, 60] = None
+    ):
+        if inatividade is not None and not interaction.permissions.manage_guild:
+            await interaction.response.send_message(
+                'Só quem gerencia o servidor pode alterar esse limite.', ephemeral=True
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        player = self.get_player(interaction.guild_id)
+        async with player.lock:
+            if inatividade is not None:
+                seconds = inatividade * 60
+                if not await self.save_setting(interaction.guild_id, 'idle_seconds', seconds):
+                    await interaction.followup.send('Não consegui salvar o limite.', ephemeral=True)
+                    return
+                player.idle_seconds = seconds
+            text = (
+                f'Volume: {round(player.volume * 100)}%\n'
+                f'Loop: {"ligado" if player.loop else "desligado"}\n'
+                f'Shuffle: {"ligado" if player.shuffle else "desligado"}\n'
+                f'Inatividade: {player.idle_seconds // 60} min'
+            )
+        await interaction.followup.send(text, ephemeral=True)
+
+    @app_commands.command(name='stats', description='Mostra as estatísticas musicais do servidor.')
+    @app_commands.guild_only()
+    async def stats(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            stats = await asyncio.to_thread(self.database.get_stats, interaction.guild_id)
+        except Exception as error:
+            log_failure(logger, 'Falha ao consultar estatísticas', error)
+            await interaction.followup.send('Não consegui consultar as estatísticas.', ephemeral=True)
+            return
+        embed = discord.Embed(title='Estatísticas do cativeiro', color=discord.Color.red())
+        embed.add_field(name='Registros de reprodução', value=str(stats['total']))
+        embed.add_field(name='Faixas diferentes (por link)', value=str(stats['unique_tracks']))
+        lines = []
+        for i, row in enumerate(stats['top'], 1):
+            title = discord.utils.escape_markdown(' '.join(row['title'].split())[:70])
+            lines.append(f"{i}. {title or 'Sem título'} | {row['plays']}x")
+        embed.add_field(name='Top 5', value='\n'.join(lines) or 'Nenhum registro ainda.', inline=False)
+        embed.set_footer(text='Contabiliza os registros do histórico persistente.')
+        await interaction.followup.send(
+            embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
 
     @app_commands.command(
         name='previous',
