@@ -1,0 +1,42 @@
+
+# Credenciais
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Git
+.git
+.gitignore
+
+# Ambiente virtual
+.venv
+venv
+
+# Cache Python
+**/__pycache__
+**/*.pyc
+.pytest_cache
+
+# Dados privados
+data
+logs
+musicas
+cache
+temp
+backups
+
+# Arquivos locais
+.vscode
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.mp3
+*.wav
+*.webm
+*.m4a
+*.zip
+
+# Configurações e testes locais
+spotify_test.py
