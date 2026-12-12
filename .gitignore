@@ -46,3 +46,6 @@ data/
 *.db-wal
 *.db-shm
 *.db-journal
+
+# Experimentos locais
+spotify_test.py

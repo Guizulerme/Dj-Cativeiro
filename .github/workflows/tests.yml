@@ -1,0 +1,31 @@
+
+name: DJ Cativeiro - CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Build e testes automatizados
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Construir imagem Docker
+        run: docker build -t dj-cativeiro:ci .
+
+      - name: Verificar dependencias
+        run: docker run --rm dj-cativeiro:ci python -m pip check
+
+      - name: Executar testes
+        run: docker run --rm dj-cativeiro:ci python -m unittest discover -s tests -v
