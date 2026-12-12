@@ -1,5 +1,3 @@
-import os
-
 import logging
 import os
 
@@ -36,9 +34,12 @@ class DJCativeiro(commands.Bot):
         )
 
 
+intents = discord.Intents.default()
+intents.message_content = True
+
 bot = DJCativeiro(
     command_prefix='!',
-    intents=discord.Intents.default()
+    intents=intents
 )
 
 
