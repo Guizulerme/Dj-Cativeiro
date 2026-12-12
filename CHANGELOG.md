@@ -3,7 +3,7 @@
 
 Histórico de desenvolvimento do DJ Cativeiro.
 
-## [Unreleased] - Preparação da v1.0.0
+## [1.0.0] - 2026-12-12
 - Consolidação da documentação.
 - Remoção de código legado.
 - Remoção de dependências experimentais.
