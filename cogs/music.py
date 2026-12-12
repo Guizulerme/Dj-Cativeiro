@@ -219,9 +219,9 @@ class Music(commands.Cog):
 
     @app_commands.command(
         name='play',
-        description='Adiciona uma música ou playlist do YouTube.'
+        description='Adiciona uma música, playlist ou Mix do YouTube.'
     )
-    @app_commands.describe(link='Link de vídeo ou playlist')
+    @app_commands.describe(link='Link de vídeo, playlist ou Mix')
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, link: str):
         user_voice = interaction.user.voice
@@ -344,7 +344,7 @@ class Music(commands.Cog):
             title = discord.utils.escape_markdown(result.title[:150])
             text = (
                 f'**{title}**: {len(selected)} detentos musicais adicionados.\n'
-                f'{result.skipped} entradas indisponíveis; '
+                f'{result.skipped} entradas descartadas; '
                 f'{rejected_duration} fora da regra de duração; '
                 f'{len(tracks) - len(selected)} sem espaço na fila.\n'
                 f'Foram consultadas até {MAX_PLAYLIST} entradas da playlist.'
