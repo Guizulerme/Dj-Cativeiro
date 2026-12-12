@@ -1,0 +1,31 @@
+
+services:
+  dj-cativeiro:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    image: dj-cativeiro:0.12.0
+    container_name: dj-cativeiro
+
+    env_file:
+      - .env
+
+    restart: unless-stopped
+    init: true
+
+    stop_signal: SIGINT
+    stop_grace_period: 30s
+
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
