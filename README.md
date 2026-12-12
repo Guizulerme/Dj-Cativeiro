@@ -203,3 +203,8 @@ Os testes automatizados verificam componentes da aplicação. A reprodução rea
 ## Roadmap
 
 A prioridade é a estabilidade e a documentação da versão inicial. A hospedagem remota e possíveis integrações futuras, como Spotify, serão avaliadas separadamente.
+
+## Licença
+
+Este projeto está licenciado sob a licença MIT.
+Consulte o arquivo [LICENSE](LICENSE) para mais informações.
