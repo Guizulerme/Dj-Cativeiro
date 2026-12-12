@@ -23,7 +23,7 @@ def queue_embed(player, page=1):
     return embed
 
 
-def panel_embed(player):
+def panel_embed(player, permanent=False):
     track = player.current
     embed = discord.Embed(title='🎧 Cativeiro musical', color=discord.Color.red())
     if track:
@@ -50,7 +50,10 @@ def panel_embed(player):
     embed.add_field(name='Shuffle', value='Ligado' if player.shuffle else 'Desligado')
     if player.queue:
         embed.add_field(name='Próxima', value=player.queue[0].title[:150], inline=False)
-    embed.set_footer(text='Você tem direito a permanecer ouvindo.')
+    footer = 'Você tem direito a permanecer ouvindo.'
+    if permanent:
+        footer = 'Cole um link de música, playlist ou Mix neste canal.'
+    embed.set_footer(text=footer)
     return embed
 
 

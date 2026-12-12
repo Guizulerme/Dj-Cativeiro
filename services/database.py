@@ -31,9 +31,15 @@ class Database:
                     shuffle INTEGER NOT NULL DEFAULT 0 CHECK(shuffle IN (0, 1)),
                     loop INTEGER NOT NULL DEFAULT 0 CHECK(loop IN (0, 1)),
                     idle_seconds INTEGER NOT NULL DEFAULT 300 CHECK(idle_seconds BETWEEN 60 AND 3600),
-                    music_channel_id TEXT
+                    music_channel_id TEXT,
+                    panel_message_id TEXT
                 )
             ''')
+            # Migração da v0.10: preserva os registros existentes.
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(guild_settings)')}
+            if 'panel_message_id' not in columns:
+                conn.execute('ALTER TABLE guild_settings ADD COLUMN panel_message_id TEXT')
+
             conn.execute('''
                 CREATE INDEX IF NOT EXISTS idx_history_guild
                 ON playback_history (guild_id, id)
@@ -89,11 +95,27 @@ class Database:
             raise ValueError('Valor de configuração inválido.')
 
         with closing(sqlite3.connect(self.path)) as conn, conn:
+            if field == 'music_channel_id':
+                conn.execute('UPDATE guild_settings SET panel_message_id = NULL WHERE guild_id = ? AND music_channel_id IS NOT ?', (str(guild_id), value))
             conn.execute(f'''
                 INSERT INTO guild_settings (guild_id, {field})
                 VALUES (?, ?)
                 ON CONFLICT(guild_id) DO UPDATE SET {field} = excluded.{field}
             ''', (str(guild_id), value))
+
+    def save_music_panel(self, guild_id, channel_id, message_id):
+        """Salva o canal e a mensagem em uma única transação."""
+        for value in (guild_id, channel_id, message_id):
+            if type(value) is not int or value <= 0:
+                raise ValueError('Identificador inválido.')
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute('''
+                INSERT INTO guild_settings (guild_id, music_channel_id, panel_message_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    music_channel_id = excluded.music_channel_id,
+                    panel_message_id = excluded.panel_message_id
+            ''', (str(guild_id), str(channel_id), str(message_id)))
 
     def get_stats(self, guild_id):
         with closing(sqlite3.connect(self.path)) as conn:

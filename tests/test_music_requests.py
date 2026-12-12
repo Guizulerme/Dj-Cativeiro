@@ -1,0 +1,79 @@
+import asyncio
+import unittest
+from collections import deque
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from cogs.music import Music
+
+
+class MusicRequestTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cog = Mock()
+        self.cog.music_channel_id.return_value = 10
+        self.cog.panel_manager.refresh_panel = AsyncMock(return_value=True)
+        self.cog.request_music = AsyncMock(return_value=(True, 'Pedido aceito'))
+        self.channel = Mock(id=20)
+        self.voice = Mock(channel=self.channel)
+        self.voice.is_connected.return_value = True
+        self.guild = SimpleNamespace(id=1, voice_client=self.voice)
+        self.member = SimpleNamespace(id=2, bot=False, voice=SimpleNamespace(channel=self.channel))
+        self.message = SimpleNamespace(guild=self.guild, author=self.member,
+            webhook_id=None, channel=SimpleNamespace(id=10), content='https://youtu.be/example',
+            reply=AsyncMock())
+        self.player = Mock(queue=deque(), lock=asyncio.Lock())
+        self.cog.get_player.return_value = self.player
+        self.cog.request_limiter.search = AsyncMock()
+
+    async def test_message_dispatches_to_shared_request(self):
+        await Music.on_message(self.cog, self.message)
+        self.cog.request_music.assert_awaited_once_with(
+            self.guild, self.member, self.message.content, request_channel_id=10)
+        self.message.reply.assert_awaited_once()
+
+    async def test_other_channels_and_bots_ignored(self):
+        self.message.channel.id = 11
+        await Music.on_message(self.cog, self.message)
+        self.message.channel.id = 10
+        self.member.bot = True
+        await Music.on_message(self.cog, self.message)
+        self.member.bot = False
+        self.message.webhook_id = 123
+        await Music.on_message(self.cog, self.message)
+        self.cog.request_music.assert_not_awaited()
+        self.message.reply.assert_not_awaited()
+
+    async def test_no_voice_no_search(self):
+        self.member.voice = None
+        ok, _ = await Music.request_music(self.cog, self.guild, self.member, self.message.content)
+        self.assertFalse(ok)
+        self.cog.request_limiter.search.assert_not_awaited()
+
+    async def test_full_queue_no_search(self):
+        self.player.queue.extend([None] * 80)
+        with patch('cogs.music.is_playlist_link', return_value=False):
+            ok, _ = await Music.request_music(self.cog, self.guild, self.member, self.message.content)
+        self.assertFalse(ok)
+        self.cog.request_limiter.search.assert_not_awaited()
+
+    async def test_single_track_uses_existing_player(self):
+        track = SimpleNamespace(title='Faixa', duration=180)
+        self.cog.request_limiter.search.return_value = track
+        with patch('cogs.music.is_playlist_link', return_value=False), patch('cogs.music.allowed_duration', return_value=True):
+            ok, _ = await Music.request_music(self.cog, self.guild, self.member, self.message.content)
+        self.assertTrue(ok)
+        self.player.add.assert_called_once_with(track)
+        self.player.play_next.assert_called_once_with(self.voice)
+
+    async def test_channel_change_during_search_rejects_old_request(self):
+        track = SimpleNamespace(title='Faixa', duration=180)
+        self.cog.request_limiter.search.return_value = track
+        self.cog.music_channel_id.return_value = 11
+        with patch('cogs.music.is_playlist_link', return_value=False), patch('cogs.music.allowed_duration', return_value=True):
+            ok, _ = await Music.request_music(self.cog, self.guild, self.member, self.message.content, request_channel_id=10)
+        self.assertFalse(ok)
+        self.player.add.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

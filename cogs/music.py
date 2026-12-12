@@ -99,6 +99,10 @@ class Music(commands.Cog):
     @tasks.loop(seconds=PANEL_REFRESH_SECONDS)
     async def maintenance(self):
 
+        for guild in self.bot.guilds:
+            if self.music_channel_id(guild.id) is not None:
+                self.get_player(guild.id)
+
         for guild_id, player in list(self.players.items()):
 
             try:
@@ -224,12 +228,21 @@ class Music(commands.Cog):
     @app_commands.describe(link='Link de vídeo, playlist ou Mix')
     @app_commands.guild_only()
     async def play(self, interaction: discord.Interaction, link: str):
-        user_voice = interaction.user.voice
+        await interaction.response.defer()
+        ok, text = await self.request_music(interaction.guild, interaction.user, link)
+        await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions.none())
+        if ok and not await self.panel_manager.refresh_panel(interaction.guild_id):
+            await self.panel_manager.show_panel(interaction)
+
+    def music_channel_id(self, guild_id):
+        value = self.settings_cache.get(str(guild_id), {}).get('music_channel_id')
+        return int(value) if value else None
+
+    async def request_music(self, guild, member, link, *, request_channel_id=None):
+        """Fluxo compartilhado entre /play e pedidos por mensagem."""
+        user_voice = getattr(member, 'voice', None)
         if not user_voice or not user_voice.channel:
-            await interaction.response.send_message(
-                'Entra na call primeiro, desgraça!', ephemeral=True
-            )
-            return
+            return False, 'Entra na call primeiro, desgraça!'
 
         link = link.strip()
         try:
@@ -237,108 +250,72 @@ class Music(commands.Cog):
             if is_playlist:
                 link = playlist_url(link)
         except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
-            return
+            return False, str(error)
 
         channel = user_voice.channel
-        player = self.get_player(interaction.guild_id)
-        await interaction.response.defer()
-
-        voice = interaction.guild.voice_client
+        player = self.get_player(guild.id)
+        voice = guild.voice_client
         if voice and voice.channel != channel:
-            await interaction.followup.send('Já estou trabalhando em outra call!')
-            return
-
+            return False, 'Já estou trabalhando em outra call!'
         if len(player.queue) >= MAX_QUEUE:
-            await interaction.followup.send('O cativeiro atingiu sua lotação!')
-            return
+            return False, 'O cativeiro atingiu sua lotação!'
 
         try:
             result = await self.request_limiter.search(
-                interaction.guild_id,
-                interaction.user.id,
+                guild.id, member.id,
                 PLAYLIST_COOLDOWN if is_playlist else PLAY_COOLDOWN,
                 extract_playlist if is_playlist else extract_audio,
-                link,
-                timeout=SEARCH_TIMEOUT
+                link, timeout=SEARCH_TIMEOUT
             )
             tracks = result.tracks if is_playlist else [result]
-
         except RateLimitError as error:
             logger.warning('Pedido recusado pelo limitador.')
-            await interaction.followup.send(str(error), ephemeral=True)
-            return
-
+            return False, str(error)
         except TimeoutError:
             logger.warning('Tempo limite da pesquisa atingido.')
-            await interaction.followup.send(
-                'A pesquisa demorou demais. Tente novamente mais tarde.',
-                ephemeral=True
-            )
-            return
-
+            return False, 'A pesquisa demorou demais. Tente novamente mais tarde.'
         except Exception as error:
             log_failure(logger, 'Falha na pesquisa', error)
-            await interaction.followup.send(
-                'Deu merda! Não consegui carregar o link.'
-            )
-            return
+            return False, 'Deu merda! Não consegui carregar o link.'
 
         if not tracks:
-            await interaction.followup.send('Nenhuma faixa utilizável encontrada.')
-            return
-
+            return False, 'Nenhuma faixa utilizável encontrada.'
         original_count = len(tracks)
-        tracks = [
-            track for track in tracks
-            if allowed_duration(track, MAX_TRACK_DURATION)
-        ]
+        tracks = [track for track in tracks if allowed_duration(track, MAX_TRACK_DURATION)]
         rejected_duration = original_count - len(tracks)
-
         if rejected_duration:
             logger.info('%d faixas descartadas pela regra de duração.', rejected_duration)
-
         if not tracks:
-            await interaction.followup.send(
-                f'Nenhuma faixa com duração conhecida de até '
-                f'{MAX_TRACK_DURATION // 60} minutos.',
-                ephemeral=True
-            )
-            return
+            return False, f'Nenhuma faixa com duração conhecida de até {MAX_TRACK_DURATION // 60} minutos.'
 
         async with player.lock:
-            if not interaction.user.voice or interaction.user.voice.channel != channel:
-                await interaction.followup.send('Tu saiu da call, criatura!')
-                return
-
-            voice = interaction.guild.voice_client
+            if request_channel_id is not None and self.music_channel_id(guild.id) != request_channel_id:
+                return False, 'O canal musical mudou. Envie o pedido no novo canal.'
+            if not member.voice or member.voice.channel != channel:
+                return False, 'Tu saiu da call, criatura!'
+            voice = guild.voice_client
             if voice and voice.channel != channel:
-                await interaction.followup.send('Já estou trabalhando em outra call!')
-                return
-
+                return False, 'Já estou trabalhando em outra call!'
             available = max(0, MAX_QUEUE - len(player.queue))
             selected = tracks[:available]
             if not selected:
-                await interaction.followup.send('O cativeiro atingiu sua lotação!')
-                return
-
+                return False, 'O cativeiro atingiu sua lotação!'
             if not voice or not voice.is_connected():
                 try:
                     voice = await channel.connect()
                 except (discord.DiscordException, asyncio.TimeoutError) as error:
                     log_failure(logger, 'Falha na conexão de voz', error)
-                    await interaction.followup.send('Não consegui entrar na call.')
-                    return
+                    return False, 'Não consegui entrar na call.'
                 player.empty_since = None
-
+            if not member.voice or member.voice.channel != channel:
+                return False, 'Tu saiu da call, criatura!'
+            if request_channel_id is not None and self.music_channel_id(guild.id) != request_channel_id:
+                return False, 'O canal musical mudou. Envie o pedido no novo canal.'
             for track in selected:
                 player.add(track)
             started = player.play_next(voice)
-            logger.info(
-                'Pedido aceito: tipo=%s, adicionadas=%d, fila=%d',
-                'playlist' if is_playlist else 'faixa',
-                len(selected), len(player.queue)
-            )
+            logger.info('Pedido aceito: tipo=%s, adicionadas=%d, fila=%d',
+                        'playlist' if is_playlist else 'faixa', len(selected), len(player.queue))
 
         if is_playlist:
             title = discord.utils.escape_markdown(result.title[:150])
@@ -352,12 +329,47 @@ class Music(commands.Cog):
         else:
             title = discord.utils.escape_markdown(selected[0].title[:200])
             text = f'Carregando: **{title}**' if started else f'**{title}** adicionada à fila.'
+        return True, text
 
-        await interaction.followup.send(
-            text, allowed_mentions=discord.AllowedMentions.none()
-        )
-        if not await self.panel_manager.refresh_panel(interaction.guild_id):
-            await self.panel_manager.show_panel(interaction)
+    @app_commands.command(name='setup', description='Configura o canal musical e seu painel permanente.')
+    @app_commands.describe(canal='Canal de texto para receber pedidos musicais')
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_guild=True)
+    async def setup_channel(self, interaction: discord.Interaction, canal: discord.TextChannel):
+        if not interaction.permissions.manage_guild:
+            await interaction.response.send_message('Só quem gerencia o servidor pode configurar o canal.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        permissions = canal.permissions_for(interaction.guild.me)
+        if not all((permissions.view_channel, permissions.send_messages,
+                    permissions.embed_links, permissions.read_message_history)):
+            await interaction.followup.send('Preciso ver o canal, enviar mensagens, incorporar links e ler o histórico.', ephemeral=True)
+            return
+        message = await self.panel_manager.configure_channel(interaction.guild_id, canal)
+        if message is None:
+            await interaction.followup.send('Não consegui configurar o painel. Confira os logs e permissões.', ephemeral=True)
+            return
+        await interaction.followup.send(f'Canal musical configurado: {canal.mention} | [Abrir painel]({message.jump_url})', ephemeral=True)
+
+    @commands.Cog.listener()
+    async def on_message(self, message):
+        if message.guild is None or message.author.bot or message.webhook_id is not None:
+            return
+        if self.music_channel_id(message.guild.id) != message.channel.id:
+            return
+        link = message.content.strip()
+        if link.startswith('<') and link.endswith('>'):
+            link = link[1:-1]
+        if not link.startswith(('https://', 'http://')) or any(c.isspace() for c in link):
+            return
+        try:
+            ok, text = await self.request_music(message.guild, message.author, link,
+                                                request_channel_id=message.channel.id)
+            await message.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            if ok:
+                await self.panel_manager.refresh_panel(message.guild.id)
+        except Exception as error:
+            log_failure(logger, 'Falha no pedido por mensagem', error)
 
     async def send_persistent_history(self, interaction):
         try:
@@ -766,12 +778,13 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def nowplaying(self, interaction: discord.Interaction):
 
-        if await self.get_voice(interaction) is None:
+        permanent = self.music_channel_id(interaction.guild_id) is not None
+        if not permanent and await self.get_voice(interaction) is None:
             return
 
         await interaction.response.defer(ephemeral=True)
 
-        if await self.panel_manager.show_panel(interaction):
+        if await self.panel_manager.show_panel(interaction) and not permanent:
 
             await interaction.followup.send(
                 'Painel aberto!',
