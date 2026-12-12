@@ -29,17 +29,38 @@ def is_playlist_link(link):
 
 def playlist_url(link):
     validate_link(link)
-
-    values = parse_qs(urlparse(link).query, keep_blank_values=True).get('list', [])
+    parsed = urlparse(link)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    values = params.get('list', [])
 
     if len(values) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]+', values[0]):
         raise ValueError('Envie um link com uma playlist do YouTube.')
 
-    return 'https://www.youtube.com/playlist?' + urlencode({'list': values[0]})
+    playlist_id = values[0]
+
+    # Mixes são rádios dinâmicas: preservar o vídeo de referência.
+    if playlist_id.startswith('RD'):
+        seeds = params.get('v', [])
+        if not seeds and parsed.hostname == 'youtu.be':
+            seeds = [parsed.path.strip('/')]
+        if not seeds and re.fullmatch(r'RD[A-Za-z0-9_-]{11}', playlist_id):
+            seeds = [playlist_id[2:]]
+
+        if len(seeds) != 1 or not re.fullmatch(r'[A-Za-z0-9_-]{11}', seeds[0]):
+            raise ValueError('Envie o link do Mix aberto em um vídeo do YouTube.')
+
+        return 'https://www.youtube.com/watch?' + urlencode({
+            'v': seeds[0],
+            'list': playlist_id,
+            'start_radio': '1',
+        })
+
+    return 'https://www.youtube.com/playlist?' + urlencode({'list': playlist_id})
 
 
 def extract_playlist(link):
     url = playlist_url(link)
+    is_mix = parse_qs(urlparse(url).query)['list'][0].startswith('RD')
 
     options = {
         'extract_flat': 'in_playlist',
@@ -52,6 +73,7 @@ def extract_playlist(link):
 
     tracks = []
     skipped = 0
+    seen = set()
 
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -87,6 +109,12 @@ def extract_playlist(link):
                 skipped += 1
                 continue
 
+            # Evita repetições da rádio, mas preserva playlists manuais.
+            if is_mix and video_id in seen:
+                skipped += 1
+                continue
+            seen.add(video_id)
+
             video_url = f'https://www.youtube.com/watch?v={video_id}'
             duration = entry.get('duration')
 
@@ -120,7 +148,7 @@ def extract_playlist(link):
             )
 
         return Playlist(
-            info.get('title') or 'Playlist',
+            info.get('title') or ('YouTube Mix' if is_mix else 'Playlist'),
             tracks,
             skipped
         )
