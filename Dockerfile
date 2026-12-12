@@ -24,7 +24,7 @@ COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
 
 # Código da aplicação
-COPY main.py config.py player.py sources.py ./
+COPY main.py config.py ./
 COPY cogs/ ./cogs/
 COPY services/ ./services/
 COPY views/ ./views/

@@ -1,6 +1,6 @@
 # DJ Cativeiro
 
-Bot de música para Discord desenvolvido em Python, com gerenciamento de filas, playlists, painel interativo e persistência de dados. Criado para o servidor Boca de LAN como projeto de aprendizado de desenvolvimento backend, arquitetura modular, testes automatizados e containerização.
+Bot de música para Discord desenvolvido em Python, com gerenciamento de filas, playlists, painel interativo e persistência de dados. Criado para o servidor pessoal como projeto de aprendizado de desenvolvimento backend, arquitetura modular, testes automatizados e containerização.
 
 > O projeto pode ser executado localmente com Docker. A hospedagem em um servidor remoto e a integração com Spotify não fazem parte da versão inicial.
 
@@ -53,8 +53,6 @@ DJ Cativeiro/
 ├── tests/                   # Testes automatizados
 ├── config.py                # Configurações não secretas
 ├── main.py                  # Ponto de entrada
-├── player.py                # Reexportação de compatibilidade
-├── sources.py               # Reexportação de compatibilidade
 ├── requirements.txt         # Dependências Python
 ├── Dockerfile               # Construção da imagem
 ├── compose.yaml             # Configuração do container
