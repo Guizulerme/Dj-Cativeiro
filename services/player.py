@@ -36,6 +36,7 @@ class MusicPlayer:
         self.retired = set()
         self.started_at = None
         self.paused_at = None
+        self._playback_resumed_at = 0
         self.skipping = False
         self.status = 'Aguardando música'
         self.idle_since = None
@@ -80,13 +81,12 @@ class MusicPlayer:
             voice.play(audio, after=after)
             started = True
             self.started_at = time.monotonic()
+            self._playback_resumed_at = self.started_at
             self.paused_at = None
             self.status = 'Reproduzindo'
-            active_since = time.monotonic()
             while not finished.done():
-                if self.paused_at is not None:
-                    active_since = time.monotonic()
-                elif time.monotonic() - max(active_since, audio.last_frame_at) >= PLAYBACK_STALL_TIMEOUT:
+                last_progress = max(self._playback_resumed_at, audio.last_frame_at)
+                if self.paused_at is None and time.monotonic() - last_progress >= PLAYBACK_STALL_TIMEOUT:
                     voice.stop()
                     raise TimeoutError('A fonte de áudio parou de enviar quadros.')
                 await asyncio.wait((finished,), timeout=min(1, PLAYBACK_STALL_TIMEOUT))
@@ -123,7 +123,7 @@ class MusicPlayer:
                 self.skipping = False
                 self.status = 'Preparando áudio...'
                 self.returning = False
-                played = False
+                played_in_session = False
                 try:
                     self._sync_cache()
                     file = await cache.get(track)
@@ -134,7 +134,7 @@ class MusicPlayer:
                             break
                         error, elapsed = await self._play_file(voice, file)
                         if error is None and elapsed > 0:
-                            played = True
+                            played_in_session = True
                         if self.skipping:
                             self.status = 'Faixa pulada'
                             break
@@ -143,12 +143,16 @@ class MusicPlayer:
                         duration = track.duration
                         if duration:
                             tolerance = max(2, min(8, duration * 0.05))
-                            interrupted = elapsed + tolerance < duration
+                            interrupted = elapsed <= 0 or elapsed + tolerance < duration
                         else:
                             interrupted = elapsed < 1
-                        if interrupted:
+                        if interrupted or not voice.is_connected():
                             self.status = 'Áudio terminou antes do esperado'
                             logger.warning('Faixa interrompida: %.1fs de %ss.', elapsed, duration)
+                            break
+                        await self._record_history(track)
+                        if self.skipping:
+                            self.status = 'Faixa pulada'
                             break
                         if not self.loop:
                             self.status = 'Faixa encerrada'
@@ -164,16 +168,12 @@ class MusicPlayer:
                     else:
                         log_failure(logger, 'Falha na reprodução da faixa', error)
                         self.status = 'Falha ao reproduzir uma faixa'
-                remember = played and not self.returning
-                if remember:
+                if played_in_session and not self.returning:
                     self.history.append(track)
                 self.current = None
                 self.started_at = None
                 self.paused_at = None
                 self._sync_cache()
-
-                if remember:
-                    await self._record_history(track)
         finally:
             if self.cache is cache:
                 self.cache = None
@@ -226,8 +226,9 @@ class MusicPlayer:
         if not voice.is_paused():
             return False
         voice.resume()
+        self._playback_resumed_at = time.monotonic()
         if self.paused_at is not None and self.started_at is not None:
-            self.started_at += time.monotonic() - self.paused_at
+            self.started_at += self._playback_resumed_at - self.paused_at
         self.paused_at = None
         self.status = 'Reproduzindo'
         return True

@@ -39,8 +39,64 @@ class HistoryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.player.history[0].title, 'A')
 
     async def test_failed_play_is_not_recorded(self):
-        await self.play([(RuntimeError('fake audio error'), 0)])
+        await self.play([(RuntimeError('fake audio error'), 9)])
         self.assertEqual(self.db.get_history(123), [])
+
+    async def test_early_end_stays_in_session_history_only(self):
+        await self.play([(None, 3)])
+        self.assertEqual(self.db.get_history(123), [])
+        self.assertEqual([track.title for track in self.player.history], ['A'])
+        self.player.current = Track('B', 'fake')
+        self.assertTrue(self.player.previous(self.voice))
+        self.assertEqual([track.title for track in self.player.queue], ['A', 'B'])
+
+    async def test_skip_near_end_is_not_counted(self):
+        self.player.add(Track('A', 'fake', url='https://example.org/A', duration=10))
+
+        async def skip(voice, file):
+            self.assertTrue(self.player.skip(voice))
+            return None, 9
+
+        with patch.object(self.player, '_play_file', side_effect=skip):
+            self.assertTrue(self.player.play_next(self.voice))
+            await self.player.task
+
+        self.assertEqual(self.db.get_history(123), [])
+        self.assertEqual([track.title for track in self.player.history], ['A'])
+
+    async def test_disconnect_near_end_is_not_counted(self):
+        self.player.add(Track('A', 'fake', url='https://example.org/A', duration=10))
+
+        async def disconnect(voice, file):
+            voice.is_connected.return_value = False
+            return None, 9
+
+        with patch.object(self.player, '_play_file', side_effect=disconnect):
+            self.assertTrue(self.player.play_next(self.voice))
+            await self.player.task
+
+        self.assertEqual(self.db.get_history(123), [])
+
+    async def test_completed_loop_cycles_count_even_if_next_cycle_is_skipped(self):
+        self.player.loop = True
+        self.player.add(Track('A', 'fake', url='https://example.org/A', duration=10))
+        cycles = 0
+
+        async def play_cycle(voice, file):
+            nonlocal cycles
+            cycles += 1
+            if cycles == 3:
+                self.assertTrue(self.player.skip(voice))
+                return None, 9
+            return None, 8
+
+        with patch.object(self.player, '_play_file', side_effect=play_cycle):
+            self.assertTrue(self.player.play_next(self.voice))
+            await self.player.task
+
+        self.assertEqual([row['title'] for row in self.db.get_history(123)], ['A', 'A'])
+        self.assertEqual(self.db.get_stats(123)['total'], 2)
+        self.assertEqual([track.title for track in self.player.history], ['A'])
 
     async def test_playback_order_and_guild_isolation(self):
         await self.play([(None, 10), (None, 10)], ('A', 'B'))
