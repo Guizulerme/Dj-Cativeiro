@@ -247,7 +247,8 @@ class MusicPlayer:
             self._sync_cache()
         return True
 
-    def _cancel(self, voice=None):
+    def reset_voice(self, voice=None):
+        """Encerra a sessão de reprodução sem esvaziar a fila."""
         task, self.task = (self.task, None)
         self.cache = None
         if voice is not None:
@@ -263,7 +264,7 @@ class MusicPlayer:
 
     def stop(self, voice=None):
         self.queue.clear()
-        self._cancel(voice)
+        self.reset_voice(voice)
         self.status = 'A festa acabou!'
 
     def _sync_cache(self):

@@ -10,7 +10,7 @@ from discord.ext import commands, tasks
 from config import (
     IDLE_SECONDS, MAX_QUEUE, MAX_PLAYLIST, PANEL_REFRESH_SECONDS,
     PLAY_COOLDOWN, PLAYLIST_COOLDOWN, MAX_TRACK_DURATION, SEARCH_TIMEOUT,
-    HISTORY_LIMIT, MUSIC_SHUTDOWN_TIMEOUT
+    HISTORY_LIMIT, MUSIC_SHUTDOWN_TIMEOUT, VOICE_RECONNECT_GRACE_SECONDS
 )
 from services.database import Database
 from services.player import MusicPlayer
@@ -119,9 +119,8 @@ class Music(commands.Cog):
 
             try:
                 guild = self.bot.get_guild(guild_id)
-                voice = guild.voice_client if guild else None
-
                 async with player.lock:
+                    voice = guild.voice_client if guild else None
 
                     if not voice or not voice.is_connected():
 
@@ -177,6 +176,61 @@ class Music(commands.Cog):
     async def before_maintenance(self):
         await self.bot.wait_until_ready()
 
+    async def ensure_voice(self, guild, member, channel, player):
+        """Reutiliza ou recupera a conexão sob o lock do player."""
+        if self.closing:
+            return None, 'O serviço de música está encerrando.'
+        voice = guild.voice_client
+        if voice is not None and voice.channel == channel and not voice.is_connected():
+            try:
+                async with asyncio.timeout(VOICE_RECONNECT_GRACE_SECONDS):
+                    while (
+                        guild.voice_client is voice
+                        and voice.channel == channel
+                        and not voice.is_connected()
+                    ):
+                        await asyncio.sleep(0.25)
+            except TimeoutError:
+                pass
+            voice = guild.voice_client
+
+        if self.closing:
+            return None, 'O serviço de música está encerrando.'
+        if getattr(member.voice, 'channel', None) != channel:
+            return None, 'Tu saiu da call, criatura!'
+        if voice is not None and voice.channel != channel:
+            return None, 'Já estou trabalhando em outra call!'
+        if voice is not None and voice.is_connected():
+            return voice, None
+
+        if voice is not None:
+            try:
+                await voice.disconnect(force=True)
+            except (discord.DiscordException, OSError, TimeoutError) as error:
+                log_failure(logger, 'Falha ao encerrar conexão de voz antiga', error)
+                return None, 'Não consegui recuperar a conexão de voz.'
+            if guild.voice_client is not None:
+                logger.warning('A conexão de voz continuou registrada após a desconexão.')
+                return None, 'Não consegui recuperar a conexão de voz.'
+
+        if self.closing:
+            return None, 'O serviço de música está encerrando.'
+        if getattr(member.voice, 'channel', None) != channel:
+            return None, 'Tu saiu da call, criatura!'
+        if player.task is not None:
+            player.reset_voice()
+        try:
+            voice = await channel.connect()
+        except (discord.DiscordException, OSError, TimeoutError) as error:
+            log_failure(logger, 'Falha na conexão de voz', error)
+            return None, 'Não consegui entrar na call.'
+        if self.closing:
+            await voice.disconnect()
+            return None, 'O serviço de música está encerrando.'
+        player.idle_since = time.monotonic()
+        player.empty_since = None
+        return voice, None
+
     @app_commands.command(
         name='join',
         description='Convoca o DJ Cativeiro.'
@@ -200,45 +254,14 @@ class Music(commands.Cog):
         player = self.get_player(interaction.guild_id)
 
         async with player.lock:
-
-            if self.closing:
-                await interaction.followup.send('O serviço de música está encerrando.')
-                return
-
-            voice = interaction.guild.voice_client
-
-            if voice and voice.channel != user_voice.channel:
-
-                await interaction.followup.send(
-                    'Já estou trabalhando em outra call!'
-                )
-
-                return
-
-            if not voice or not voice.is_connected():
-
-                try:
-                    voice = await user_voice.channel.connect()
-
-                except (discord.DiscordException, asyncio.TimeoutError) as error:
-
-                    log_failure(logger, 'Falha na conexão de voz', error)
-
-                    await interaction.followup.send(
-                        'Não consegui entrar na call.'
-                    )
-
-                    return
-
-                if self.closing:
-                    await voice.disconnect()
-                    await interaction.followup.send('O serviço de música está encerrando.')
-                    return
-                player.idle_since = time.monotonic()
-                player.empty_since = None
+            voice, error = await self.ensure_voice(
+                interaction.guild, interaction.user, user_voice.channel, player,
+            )
+            if voice is not None:
+                player.play_next(voice)
 
         await interaction.followup.send(
-            'O cativeiro musical está aberto!'
+            error or 'O cativeiro musical está aberto!'
         )
 
     @app_commands.command(
@@ -317,23 +340,13 @@ class Music(commands.Cog):
                 return False, 'O canal musical mudou. Envie o pedido no novo canal.'
             if not member.voice or member.voice.channel != channel:
                 return False, 'Tu saiu da call, criatura!'
-            voice = guild.voice_client
-            if voice and voice.channel != channel:
-                return False, 'Já estou trabalhando em outra call!'
             available = max(0, MAX_QUEUE - len(player.queue))
             selected = tracks[:available]
             if not selected:
                 return False, 'O cativeiro atingiu sua lotação!'
-            if not voice or not voice.is_connected():
-                try:
-                    voice = await channel.connect()
-                except (discord.DiscordException, asyncio.TimeoutError) as error:
-                    log_failure(logger, 'Falha na conexão de voz', error)
-                    return False, 'Não consegui entrar na call.'
-                if self.closing:
-                    await voice.disconnect()
-                    return False, 'O serviço de música está encerrando.'
-                player.empty_since = None
+            voice, error = await self.ensure_voice(guild, member, channel, player)
+            if voice is None:
+                return False, error
             if not member.voice or member.voice.channel != channel:
                 return False, 'Tu saiu da call, criatura!'
             if request_channel_id is not None and self.music_channel_id(guild.id) != request_channel_id:
