@@ -10,6 +10,7 @@ from cogs.music import Music
 class MusicRequestTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.cog = Mock()
+        self.cog.closing = False
         self.cog.music_channel_id.return_value = 10
         self.cog.panel_manager.refresh_panel = AsyncMock(return_value=True)
         self.cog.request_music = AsyncMock(return_value=(True, 'Pedido aceito'))

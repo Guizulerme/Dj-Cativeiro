@@ -1,11 +1,20 @@
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
 from config import DOWNLOAD_MAX_SIZE, DOWNLOAD_TIMEOUT
 
 logger = logging.getLogger('dj_cativeiro.downloader')
+
+# Resolve executáveis, diretórios temporários, certificados e locale.
+DOWNLOAD_ENV_KEYS = {
+    'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC',
+    'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME',
+    'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE',
+    'SSL_CERT_FILE', 'SSL_CERT_DIR',
+}
 
 async def download_audio(track, directory):
 
@@ -37,7 +46,8 @@ async def download_audio(track, directory):
         '--',
         track.url,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE
+        stderr=asyncio.subprocess.PIPE,
+        env={key: value for key, value in os.environ.items() if key.upper() in DOWNLOAD_ENV_KEYS},
     ))
 
     # Protege a criação do processo para conseguir encerrá-lo se houver skip.

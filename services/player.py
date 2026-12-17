@@ -7,7 +7,10 @@ from itertools import islice
 
 import discord
 
-from config import DEFAULT_VOLUME, HISTORY_LIMIT, MAX_QUEUE, PREFETCH_COUNT
+from config import (
+    AUDIO_CLEANUP_TIMEOUT, DEFAULT_VOLUME, HISTORY_LIMIT, MAX_QUEUE,
+    PLAYBACK_STALL_TIMEOUT, PREFETCH_COUNT,
+)
 from services.audio import CachedAudio
 from services.downloader import download_audio
 from services.prefetch import PrefetchCache
@@ -79,16 +82,29 @@ class MusicPlayer:
             self.started_at = time.monotonic()
             self.paused_at = None
             self.status = 'Reproduzindo'
-            error = await finished
-            return (error, self.elapsed)
+            active_since = time.monotonic()
+            while not finished.done():
+                if self.paused_at is not None:
+                    active_since = time.monotonic()
+                elif time.monotonic() - max(active_since, audio.last_frame_at) >= PLAYBACK_STALL_TIMEOUT:
+                    voice.stop()
+                    raise TimeoutError('A fonte de áudio parou de enviar quadros.')
+                await asyncio.wait((finished,), timeout=min(1, PLAYBACK_STALL_TIMEOUT))
+            return (finished.result(), self.elapsed)
         finally:
-            if not started:
-                audio.cleanup()
-            else:
+            finished.cancel()
+            if started:
                 try:
-                    await asyncio.wait_for(cleaned.wait(), timeout=10)
+                    await asyncio.wait_for(cleaned.wait(), timeout=AUDIO_CLEANUP_TIMEOUT)
                 except TimeoutError:
-                    logger.warning('Demora na liberação do áudio.')
+                    pass
+            if not cleaned.is_set():
+                try:
+                    async with asyncio.timeout(AUDIO_CLEANUP_TIMEOUT):
+                        await asyncio.to_thread(audio.cleanup)
+                        await cleaned.wait()
+                except Exception as error:
+                    log_failure(logger, 'Falha na limpeza da fonte de áudio', error)
 
     async def _run(self, voice):
         owner = asyncio.current_task()
@@ -161,23 +177,30 @@ class MusicPlayer:
         finally:
             if self.cache is cache:
                 self.cache = None
-            if cache is not None:
-                closing = asyncio.create_task(cache.close())
-                try:
-                    await asyncio.shield(closing)
-                except asyncio.CancelledError:
-                    await closing
-                    raise
-            if self.task is owner:
-                self.task = None
-                self.current = None
-                self.started_at = None
-                self.paused_at = None
-                self.idle_since = time.monotonic()
-                if self.status in ('Reproduzindo', 'Faixa encerrada', 'Faixa pulada'):
-                    self.status = 'Fila encerrada'
-                if self.queue and voice.is_connected():
-                    self.play_next(voice)
+            try:
+                if cache is not None:
+                    closing = asyncio.create_task(cache.close())
+                    try:
+                        await asyncio.shield(closing)
+                    except asyncio.CancelledError:
+                        try:
+                            await closing
+                        except Exception as error:
+                            log_failure(logger, 'Falha ao limpar arquivos de áudio', error)
+                        raise
+            except Exception as error:
+                log_failure(logger, 'Falha ao limpar arquivos de áudio', error)
+            finally:
+                if self.task is owner:
+                    self.task = None
+                    self.current = None
+                    self.started_at = None
+                    self.paused_at = None
+                    self.idle_since = time.monotonic()
+                    if self.status in ('Reproduzindo', 'Faixa encerrada', 'Faixa pulada'):
+                        self.status = 'Fila encerrada'
+                    if not owner.cancelling() and self.queue and voice.is_connected():
+                        self.play_next(voice)
 
     async def _record_history(self, track):
         # Mantém o banco independente do histórico usado por /previous.

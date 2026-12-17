@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -20,7 +21,7 @@ class MusicChannelDatabaseTests(unittest.TestCase):
 
     def test_migration_preserves_history_and_settings(self):
         # Simula o esquema anterior à v0.11.
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute('''CREATE TABLE guild_settings (
                 guild_id TEXT PRIMARY KEY NOT NULL,
                 volume INTEGER NOT NULL DEFAULT 50,

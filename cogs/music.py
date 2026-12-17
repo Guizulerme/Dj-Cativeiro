@@ -10,7 +10,7 @@ from discord.ext import commands, tasks
 from config import (
     IDLE_SECONDS, MAX_QUEUE, MAX_PLAYLIST, PANEL_REFRESH_SECONDS,
     PLAY_COOLDOWN, PLAYLIST_COOLDOWN, MAX_TRACK_DURATION, SEARCH_TIMEOUT,
-    HISTORY_LIMIT
+    HISTORY_LIMIT, MUSIC_SHUTDOWN_TIMEOUT
 )
 from services.database import Database
 from services.player import MusicPlayer
@@ -33,6 +33,7 @@ class Music(commands.Cog):
         self.settings_cache = {}
         self.request_limiter = RequestLimiter()
         self.panel_manager = PanelManager(self)
+        self.closing = False
 
     async def cog_load(self):
         await asyncio.to_thread(self.database.initialize)
@@ -40,14 +41,25 @@ class Music(commands.Cog):
         logger.info('Banco SQLite inicializado.')
         self.maintenance.start()
 
-    def cog_unload(self):
+    async def cog_unload(self):
+        self.closing = True
+        maintenance_task = self.maintenance.get_task()
         self.maintenance.cancel()
+        pending = {maintenance_task} if maintenance_task is not None else set()
 
         for guild_id, player in self.players.items():
             guild = self.bot.get_guild(guild_id)
             player.stop(guild.voice_client if guild else None)
+            pending.update(player.retired)
 
         self.panel_manager.close()
+        if pending:
+            done, unfinished = await asyncio.wait(pending, timeout=MUSIC_SHUTDOWN_TIMEOUT)
+            for task in done:
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    log_failure(logger, 'Falha no encerramento da música', error)
+            if unfinished:
+                logger.warning('Encerramento da música excedeu o prazo (%d tarefas).', len(unfinished))
 
     def get_player(self, guild_id):
         if guild_id not in self.players:
@@ -189,6 +201,10 @@ class Music(commands.Cog):
 
         async with player.lock:
 
+            if self.closing:
+                await interaction.followup.send('O serviço de música está encerrando.')
+                return
+
             voice = interaction.guild.voice_client
 
             if voice and voice.channel != user_voice.channel:
@@ -202,7 +218,7 @@ class Music(commands.Cog):
             if not voice or not voice.is_connected():
 
                 try:
-                    await user_voice.channel.connect()
+                    voice = await user_voice.channel.connect()
 
                 except (discord.DiscordException, asyncio.TimeoutError) as error:
 
@@ -214,6 +230,10 @@ class Music(commands.Cog):
 
                     return
 
+                if self.closing:
+                    await voice.disconnect()
+                    await interaction.followup.send('O serviço de música está encerrando.')
+                    return
                 player.idle_since = time.monotonic()
                 player.empty_since = None
 
@@ -240,6 +260,8 @@ class Music(commands.Cog):
 
     async def request_music(self, guild, member, link, *, request_channel_id=None):
         """Fluxo compartilhado entre /play e pedidos por mensagem."""
+        if self.closing:
+            return False, 'O serviço de música está encerrando.'
         user_voice = getattr(member, 'voice', None)
         if not user_voice or not user_voice.channel:
             return False, 'Entra na call primeiro, desgraça!'
@@ -289,6 +311,8 @@ class Music(commands.Cog):
             return False, f'Nenhuma faixa com duração conhecida de até {MAX_TRACK_DURATION // 60} minutos.'
 
         async with player.lock:
+            if self.closing:
+                return False, 'O serviço de música está encerrando.'
             if request_channel_id is not None and self.music_channel_id(guild.id) != request_channel_id:
                 return False, 'O canal musical mudou. Envie o pedido no novo canal.'
             if not member.voice or member.voice.channel != channel:
@@ -306,6 +330,9 @@ class Music(commands.Cog):
                 except (discord.DiscordException, asyncio.TimeoutError) as error:
                     log_failure(logger, 'Falha na conexão de voz', error)
                     return False, 'Não consegui entrar na call.'
+                if self.closing:
+                    await voice.disconnect()
+                    return False, 'O serviço de música está encerrando.'
                 player.empty_since = None
             if not member.voice or member.voice.channel != channel:
                 return False, 'Tu saiu da call, criatura!'
