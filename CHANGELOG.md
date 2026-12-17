@@ -3,6 +3,12 @@
 
 Histórico de desenvolvimento do DJ Cativeiro.
 
+## [1.0.1]
+- A fila avança quando o áudio trava, e retomar uma faixa pausada reinicia o prazo de detecção.
+- O bot aguarda a limpeza das tarefas de áudio no desligamento. O processo de download recebe um ambiente restrito.
+- O painel permanente só é editado quando o conteúdo muda, espaça tentativas após falhas da API e é recriado quando apagado.
+- O histórico e as estatísticas passam a contar faixas concluídas. Cada ciclo completo no modo de repetição conta como uma reprodução.
+
 ## [1.0.0] - 2026-12-12
 - Consolidação da documentação.
 - Remoção de código legado.

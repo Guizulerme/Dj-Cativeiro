@@ -5,7 +5,7 @@ services:
       context: .
       dockerfile: Dockerfile
 
-    image: dj-cativeiro:0.12.0
+    image: dj-cativeiro:1.0.1
     container_name: dj-cativeiro
 
     env_file:
