@@ -8,7 +8,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
+from cogs.music import Music
+from config import PANEL_RETRY_SECONDS
 from services.database import Database
+from services.models import Track
+from services.player import MusicPlayer
 from views.panel_manager import PanelManager
 
 
@@ -82,6 +86,9 @@ class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send = AsyncMock(return_value=self.message)
         self.channel.fetch_message = AsyncMock(return_value=self.message)
         self.cog = Mock()
+        self.cog.closing = False
+        self.player = MusicPlayer()
+        self.cog.get_player.return_value = self.player
         self.cog.settings_cache = {}
         self.cog.music_channel_id.side_effect = lambda guild_id: (
             int(self.cog.settings_cache[str(guild_id)]['music_channel_id'])
@@ -90,15 +97,13 @@ class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
         self.cog.bot.user.id = 999
         self.cog.bot.get_guild.return_value.get_channel.return_value = self.channel
         self.cog.bot.get_guild.return_value.voice_client = None
-        self.manager = PanelManager(self.cog)
-        for target, kwargs in (
-            ('views.panel_manager.MusicView', {'return_value': Mock()}),
-            ('views.panel_manager.panel_embed', {'return_value': Mock()}),
-            ('views.panel_manager.log_failure', {}),
-        ):
-            patcher = patch(target, **kwargs)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.clock = Mock(return_value=100)
+        self.manager = PanelManager(self.cog, clock=self.clock)
+        self.cog.panel_manager = self.manager
+        self.addCleanup(self.manager.close)
+        patcher = patch('views.panel_manager.log_failure')
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def saved(self):
         self.cog.settings_cache['1'] = {'music_channel_id': '10', 'panel_message_id': '20'}
@@ -107,6 +112,7 @@ class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.configure_channel(1, self.channel)
         await self.manager.configure_channel(1, self.channel)
         self.channel.send.assert_awaited_once()
+        self.message.edit.assert_not_awaited()
         self.cog.database.save_music_panel.assert_called_once_with(1, 10, 20)
 
     async def test_restore_without_voice_connection(self):
@@ -117,6 +123,29 @@ class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
         self.cog.bot.add_view.assert_called_once()
         self.assertTrue(await self.manager.refresh_panel(1))
         self.assertIn(1, self.manager.panels)
+        self.message.edit.assert_awaited_once()
+
+    async def test_updates_buttons_queue_and_visible_progress(self):
+        await self.manager.configure_channel(1, self.channel)
+        self.player.add(Track('Faixa na fila', 'audio'))
+        self.assertTrue(await self.manager.refresh_panel(1))
+        embed = self.message.edit.call_args.kwargs['embed']
+        self.assertEqual(next(field.value for field in embed.fields if field.name == 'Fila'), '1')
+
+        self.player.current = Track('Faixa atual', 'audio', duration=60)
+        self.player.started_at = 100
+        self.player.paused_at = 104
+        self.assertTrue(await self.manager.refresh_panel(1))
+        self.assertEqual(self.message.edit.call_args.kwargs['view'].toggle_pause.label, 'Continuar')
+        await self.manager.refresh_panel(1)
+        self.assertEqual(self.message.edit.await_count, 2)
+
+        self.player.paused_at = 110
+        self.assertTrue(await self.manager.refresh_panel(1))
+        self.assertEqual(self.message.edit.await_count, 3)
+        embed = self.message.edit.call_args.kwargs['embed']
+        progress = next(field.value for field in embed.fields if field.name == 'Progresso aproximado')
+        self.assertIn('00:10 / 01:00', progress)
 
     async def test_deleted_panel_recreated(self):
         self.saved()
@@ -129,7 +158,48 @@ class PanelManagerTests(unittest.IsolatedAsyncioTestCase):
         self.saved()
         self.channel.fetch_message.side_effect = discord.HTTPException(Mock(status=503, reason='Unavailable'), 'temporary')
         self.assertFalse(await self.manager.refresh_panel(1))
+        self.assertFalse(await self.manager.refresh_panel(1))
+        self.channel.fetch_message.assert_awaited_once()
         self.channel.send.assert_not_awaited()
+        self.clock.return_value += PANEL_RETRY_SECONDS
+        self.channel.fetch_message.side_effect = None
+        self.assertTrue(await self.manager.refresh_panel(1))
+        self.assertEqual(self.channel.fetch_message.await_count, 2)
+
+    async def test_refresh_retries_failed_edit_without_marking_it_published(self):
+        await self.manager.configure_channel(1, self.channel)
+        self.player.loop = True
+        self.message.edit.side_effect = discord.HTTPException(Mock(status=503, reason='Unavailable'), 'temporary')
+        self.assertFalse(await self.manager.refresh_panel(1))
+        self.assertFalse(await self.manager.refresh_panel(1))
+        self.message.edit.assert_awaited_once()
+        self.clock.return_value += PANEL_RETRY_SECONDS
+        self.message.edit.side_effect = None
+        self.assertTrue(await self.manager.refresh_panel(1))
+        self.assertTrue(await self.manager.refresh_panel(1))
+        self.assertEqual(self.message.edit.await_count, 2)
+        self.channel.send.assert_awaited_once()
+
+    async def test_raw_delete_recreates_unchanged_panel_without_editing_it(self):
+        await self.manager.configure_channel(1, self.channel)
+        replacement = SimpleNamespace(id=21, channel=self.channel, edit=AsyncMock())
+        self.channel.send.return_value = replacement
+        view = self.manager.panels[1][1]
+        for message_id in (99, 20, 20):
+            payload = SimpleNamespace(guild_id=1, channel_id=10, message_id=message_id)
+            await Music.on_raw_message_delete(self.cog, payload)
+        self.assertEqual(self.channel.send.await_count, 2)
+        self.assertTrue(view.is_finished())
+        self.message.edit.assert_not_awaited()
+        self.cog.database.save_music_panel.assert_called_with(1, 10, 21)
+        self.assertTrue(await self.manager.refresh_panel(1))
+        replacement.edit.assert_not_awaited()
+
+    async def test_bulk_delete_recreates_permanent_panel(self):
+        await self.manager.configure_channel(1, self.channel)
+        payload = SimpleNamespace(guild_id=1, channel_id=10, message_ids={19, 20})
+        await Music.on_raw_bulk_message_delete(self.cog, payload)
+        self.assertEqual(self.channel.send.await_count, 2)
 
     async def test_database_failure_removes_unsaved_message(self):
         self.cog.database.save_music_panel.side_effect = sqlite3.OperationalError('test')

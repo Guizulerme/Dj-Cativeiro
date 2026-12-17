@@ -379,6 +379,20 @@ class Music(commands.Cog):
         await interaction.followup.send(f'Canal musical configurado: {canal.mention} | [Abrir painel]({message.jump_url})', ephemeral=True)
 
     @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload):
+        if not self.closing:
+            await self.panel_manager.panel_messages_deleted(
+                payload.guild_id, payload.channel_id, {payload.message_id},
+            )
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload):
+        if not self.closing:
+            await self.panel_manager.panel_messages_deleted(
+                payload.guild_id, payload.channel_id, payload.message_ids,
+            )
+
+    @commands.Cog.listener()
     async def on_message(self, message):
         if message.guild is None or message.author.bot or message.webhook_id is not None:
             return
